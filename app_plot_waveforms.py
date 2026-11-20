@@ -848,7 +848,7 @@ def download_root_file():
         root_path.relative_to(base)
     except ValueError:
         abort(400, "Resolved path escapes the ROOT directory.")
-    if root_path.suffix.lower() != ".root" or not root_path.is_file():
+    if root_path.suffix.lower() not in {".root", ".root2"} or not root_path.is_file():
         abort(404, "Indexed ROOT file is not available on the Synology mount.")
 
     return send_file(

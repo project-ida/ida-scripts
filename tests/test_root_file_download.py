@@ -86,6 +86,17 @@ class RootFileDownloadTests(unittest.TestCase):
         self.assertEqual(response.data, b"root")
         self.assertTrue(response.headers["Content-Range"].startswith("bytes 0-3/"))
 
+    def test_serves_indexed_root2_files_without_changing_filename(self):
+        for extension in (".root2", ".ROOT2"):
+            with self.subTest(extension=extension):
+                self.row["file"] = "CH4@test" + extension
+                self.index()
+                path = self.make_file()
+                response = self.get()
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.data, path.read_bytes())
+                self.assertIn(self.row["file"], response.headers["Content-Disposition"])
+
     def test_unindexed_file_is_not_served(self):
         self.make_file()
         self.assertEqual(self.get().status_code, 404)
@@ -122,10 +133,12 @@ class RootFileDownloadTests(unittest.TestCase):
         self.assertEqual(self.get().status_code, 400)
 
     def test_non_root_file_is_not_served(self):
-        self.row["file"] = "notes.txt"
-        self.make_file()
-        self.index()
-        self.assertEqual(self.get().status_code, 404)
+        for filename in ("notes.txt", "test.root3", "test.root2.txt"):
+            with self.subTest(filename=filename):
+                self.row["file"] = filename
+                self.make_file()
+                self.index()
+                self.assertEqual(self.get().status_code, 404)
 
     def test_lookup_uses_exact_bound_values(self):
         self.index()
