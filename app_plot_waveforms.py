@@ -12,6 +12,7 @@ Routes:
   /waveforms.png   -> plot only
   /waveforms.json  -> data + debug (pasteable SQL)
   /waveforms.meta  -> overlapping ROOT files (lightweight)
+  /root-files/download?computer=...&dir=...&file=... -> original indexed ROOT file
 """
 
 # Safety caps for the "all pulses with samples" JSON
@@ -28,7 +29,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import uproot
 
-from flask import Flask, request, abort, jsonify, Response
+from flask import Flask, request, abort, jsonify, Response, send_file
 from sqlalchemy import create_engine, text
 
 # -------------------- Config --------------------------------------------------
@@ -818,6 +819,46 @@ def collect_all_pulses_with_samples(params):
     return files_used, dbg, pulses_all, int(total_matching)
 
 # -------------------- Routes --------------------------------------------------
+
+@app.route("/root-files/download")
+def download_root_file():
+    """Serve one indexed ROOT file, using the viewer's existing access policy."""
+    params = {key: request.args.get(key, "") for key in (COL_COMPUTER, COL_DIR, COL_FILE)}
+    if any(not value.strip() for value in params.values()):
+        abort(400, "Provide computer, dir, and file query params.")
+
+    # Only entries in the configured ROOT index can be downloaded. Values are
+    # bound parameters, and the index table is a server-side constant.
+    sql = text(f"""
+        SELECT {COL_COMPUTER}, {COL_DIR}, {COL_FILE}
+        FROM {DEFAULT_INDEX_TABLE}
+        WHERE {COL_COMPUTER} = :computer
+          AND {COL_DIR} = :dir
+          AND {COL_FILE} = :file
+        LIMIT 1
+    """)
+    with engine.connect() as connection:
+        row = connection.execute(sql, params).mappings().first()
+    if row is None:
+        abort(404, "ROOT file is not in the index.")
+
+    base = Path(ROOT_BASE_DIR).resolve()
+    root_path = Path(safe_join(ROOT_BASE_DIR, row[COL_COMPUTER], row[COL_DIR], row[COL_FILE])).resolve()
+    try:
+        root_path.relative_to(base)
+    except ValueError:
+        abort(400, "Resolved path escapes the ROOT directory.")
+    if root_path.suffix.lower() != ".root" or not root_path.is_file():
+        abort(404, "Indexed ROOT file is not available on the Synology mount.")
+
+    return send_file(
+        str(root_path),
+        mimetype="application/octet-stream",
+        as_attachment=True,
+        download_name=Path(row[COL_FILE].replace("\\", "/")).name,
+        conditional=True,
+    )
+
 
 @app.route("/waveforms")
 def waveforms_shell():
