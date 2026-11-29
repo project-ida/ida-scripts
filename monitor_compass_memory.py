@@ -92,12 +92,18 @@ DETAILS
 - The logger records a SYSTEM row plus CoMPASS/CoMPASSPlot/CAENDPPServer and
   the five largest remaining processes by RSS+swap each sample. It uses /proc
   and does not interact with the DAQ or ROOT files.
-- Default warnings: any monitored CoMPASS process above 4 GiB RSS+swap;
-  available RAM below 4 GiB; or swap usage above 75%. Change thresholds with
-  --process-alert-gib, --available-alert-gib and --swap-alert-percent.
-- Telegram warnings repeat no more than hourly while a problem persists;
-  state survives a service restart. Failed sends retry after five minutes.
-  Stopping CoMPASS alone is not treated as a fault (intentional stops are common).
+- Below 8 GiB available RAM for five minutes sends a warning. The first sample
+  below 4 GiB sends a critical alert asking you to check the computer now.
+  Each level sends once per RAM incident. Five minutes at or above the warning
+  threshold re-arms both alerts. Use --available-alert-gib and
+  --critical-available-gib to adjust these thresholds.
+- Swap and process warnings are included in RAM alerts. Outside RAM incidents,
+  a CoMPASS process reaching 4 GiB RSS+swap or swap reaching 75% used sends a
+  warning, with hourly reminders while the problem persists. Use
+  --process-alert-gib and --swap-alert-percent to adjust those thresholds and
+  --cooldown-minutes to adjust the reminders.
+- Alert state survives a service restart. Failed sends retry after five minutes
+  while the condition persists. Stopping CoMPASS alone is not treated as a fault.
 - CSV files are written outside Git: systemd uses its LogsDirectory, while
   direct/manual invocation defaults to ~/.local/state/compass-memory-monitor.
   One file per local calendar day is retained for 14 days. Times include the
@@ -126,6 +132,8 @@ CSV_FIELDS = (
     "vsize_mib", "available_ram_mib", "used_swap_mib", "total_swap_mib",
 )
 KIB_PER_GIB = 1024 * 1024
+RAM_PERSISTENCE_SECONDS = 5 * 60
+TELEGRAM_RETRY_SECONDS = 5 * 60
 
 
 def read_meminfo() -> dict[str, int]:
@@ -245,7 +253,8 @@ def send_telegram(message: str) -> bool:
         return False
 
 
-def warnings_for(memory: dict[str, int], procs: list[dict], args: argparse.Namespace) -> list[str]:
+def process_and_swap_warnings(memory: dict[str, int], procs: list[dict],
+                              args: argparse.Namespace) -> list[str]:
     warnings = []
     if args.process_alert_gib > 0:
         for p in procs:
@@ -256,15 +265,37 @@ def warnings_for(memory: dict[str, int], procs: list[dict], args: argparse.Names
                         f"{p['name']} (PID {p['pid']}): {gib:.1f} GiB RAM+swap "
                         f"({p['rss'] / KIB_PER_GIB:.1f} GiB resident)"
                     )
-    available = memory["MemAvailable"] / KIB_PER_GIB
-    if args.available_alert_gib > 0 and available < args.available_alert_gib:
-        warnings.append(f"Available RAM: {available:.1f} GiB")
     total_swap = memory["SwapTotal"]
     if total_swap and args.swap_alert_percent > 0:
         percent = 100 * (total_swap - memory["SwapFree"]) / total_swap
         if percent >= args.swap_alert_percent:
             warnings.append(f"Swap used: {percent:.0f}%")
     return warnings
+
+
+def ram_alert_level(incident: dict, available_gib: float, now: float,
+                    args: argparse.Namespace) -> str | None:
+    """Track low RAM and recovery, and return the level reached by this sample."""
+    recovery_gib = max(args.available_alert_gib, args.critical_available_gib)
+    if recovery_gib == 0:
+        incident.clear()
+        return None
+
+    if available_gib >= recovery_gib:
+        incident.pop("low_since", None)
+        if incident:
+            recovery_since = incident.setdefault("recovery_since", now)
+            if now - recovery_since >= RAM_PERSISTENCE_SECONDS:
+                incident.clear()
+        return None
+
+    incident.pop("recovery_since", None)
+    low_since = incident.setdefault("low_since", now)
+    if 0 < args.critical_available_gib and available_gib < args.critical_available_gib:
+        return "critical"
+    if now - low_since >= RAM_PERSISTENCE_SECONDS:
+        return "warning"
+    return None
 
 
 def load_alert_state(path: Path) -> dict:
@@ -286,32 +317,60 @@ def save_alert_state(path: Path, state: dict) -> None:
     os.replace(tmp, path)
 
 
+def send_memory_alert(hostname: str, level: str, action: str, issues: list[str]) -> bool:
+    title = (
+        "🚨 *CRITICAL CoMPASS memory alert*" if level == "critical" else "⚠️ *CoMPASS memory warning*"
+    )
+    lines = [title, f"Computer: `{hostname}`", action]
+    lines.extend(f"- {issue}" for issue in issues)
+    sent = send_telegram("\n".join(lines))
+    result = "Telegram sent" if sent else "Telegram unavailable"
+    print(f"Memory {level} ({result}): " + " | ".join(issues), flush=True)
+    return sent
+
+
 def maybe_alert(folder: Path, hostname: str, memory: dict[str, int],
                 procs: list[dict], args: argparse.Namespace) -> None:
-    issues = warnings_for(memory, procs, args)
-    state_path = folder / "alert_state.json"
-    state = load_alert_state(state_path)
-    if not issues:
-        if state.get("in_alarm"):
-            save_alert_state(state_path, {"in_alarm": False, "next_attempt": 0})
-        return
-
     now = time.time()
-    if state.get("in_alarm") and now < float(state.get("next_attempt", 0)):
-        return
-    message = (
-        f"⚠️ *CoMPASS memory alert*\n"
-        f"Computer: `{hostname}`\n"
-        + "\n".join(f"- {issue}" for issue in issues)
-        + "\nCheck the acquisition machine before memory exhaustion."
-    )
-    sent = send_telegram(message)
-    save_alert_state(state_path, {
-        "in_alarm": True,
-        "next_attempt": now + (args.cooldown_minutes * 60 if sent else 300),
-    })
-    print(f"Memory warning ({'Telegram sent' if sent else 'Telegram unavailable'}): "
-          + "; ".join(issues), flush=True)
+    state_path = folder / "alert_state.json"
+    previous = load_alert_state(state_path)
+    state = previous.copy()
+    stored_incident = state.get("ram")
+    incident = stored_incident.copy() if isinstance(stored_incident, dict) else {}
+    available_gib = memory["MemAvailable"] / KIB_PER_GIB
+    level = ram_alert_level(incident, available_gib, now, args)
+    issues = process_and_swap_warnings(memory, procs, args)
+    if not issues and state.get("in_alarm"):
+        state.update(in_alarm=False, next_attempt=0)
+
+    if level and incident.get("sent_level") not in (level, "critical"):
+        retry_key = f"{level}_retry_at"
+        if now >= incident.get(retry_key, 0):
+            if level == "critical":
+                threshold = args.critical_available_gib
+                action = "Check the acquisition computer now. Memory exhaustion can stop the run."
+            else:
+                threshold = args.available_alert_gib
+                action = "Check the acquisition computer soon and arrange a response if available RAM keeps falling."
+            details = [f"Available RAM: {available_gib:.2f} GiB (threshold {threshold:g} GiB)", *issues]
+            if send_memory_alert(hostname, level, action, details):
+                incident["sent_level"] = level
+                incident.pop(retry_key, None)
+                if issues:
+                    state.update(in_alarm=True, next_attempt=now + args.cooldown_minutes * 60)
+            else:
+                incident[retry_key] = now + TELEGRAM_RETRY_SECONDS
+    elif not incident and issues and now >= float(state.get("next_attempt", 0)):
+        sent = send_memory_alert(hostname, "warning", "Review memory usage on the acquisition computer.", issues)
+        delay = args.cooldown_minutes * 60 if sent else TELEGRAM_RETRY_SECONDS
+        state.update(in_alarm=True, next_attempt=now + delay)
+
+    if incident:
+        state["ram"] = incident
+    else:
+        state.pop("ram", None)
+    if state != previous:
+        save_alert_state(state_path, state)
 
 
 def parse_args() -> argparse.Namespace:
@@ -327,12 +386,16 @@ def parse_args() -> argparse.Namespace:
                         help="Also record the N largest processes (default: 5)")
     parser.add_argument("--process-alert-gib", type=float, default=4.0,
                         help="CoMPASS RSS+swap warning threshold in GiB (0 disables)")
-    parser.add_argument("--available-alert-gib", type=float, default=4.0,
-                        help="Low available RAM warning in GiB (0 disables)")
+    parser.add_argument("--available-alert-gib", type=float, default=8.0,
+                        help="Warn after five minutes below this available RAM in GiB (default: 8, 0 disables)")
+    parser.add_argument("--critical-available-gib", type=float,
+                        help="Alert immediately below this available RAM in GiB "
+                             "(default: 4 with a higher warning threshold, 0 otherwise). "
+                             "Use 0 to disable.")
     parser.add_argument("--swap-alert-percent", type=float, default=75.0,
                         help="Swap-used warning threshold (0 disables)")
     parser.add_argument("--cooldown-minutes", type=int, default=60,
-                        help="Minutes between repeated successful alerts (default: 60)")
+                        help="Minutes between standalone swap or process warnings (default: 60)")
     parser.add_argument("--once", action="store_true",
                         help="Write one sample, print summary, no threshold alert")
     parser.add_argument("--test-telegram", action="store_true",
@@ -340,8 +403,14 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     if args.interval < 5 or args.retention_days < 1 or not 1 <= args.top <= 25:
         parser.error("interval >= 5, retention-days >= 1, and 1 <= top <= 25 required")
-    if args.process_alert_gib < 0 or args.available_alert_gib < 0:
-        parser.error("RAM thresholds must be nonnegative")
+    if args.critical_available_gib is None:
+        args.critical_available_gib = 4.0 if args.available_alert_gib > 4 else 0.0
+    if not all(0 <= threshold < float("inf") for threshold in (
+        args.process_alert_gib, args.available_alert_gib, args.critical_available_gib
+    )):
+        parser.error("RAM thresholds must be finite and nonnegative")
+    if 0 < args.available_alert_gib <= args.critical_available_gib:
+        parser.error("--critical-available-gib must be below --available-alert-gib when both are enabled")
     if not 0 <= args.swap_alert_percent <= 100 or args.cooldown_minutes < 1:
         parser.error("swap alert must be 0–100%; cooldown-minutes >= 1")
     return args
