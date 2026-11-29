@@ -49,6 +49,20 @@ Copy the existing `psql_credentials.py` beside the script (the same five
 PGHOST, PGPORT, PGDATABASE, PGUSER and PGPASSWORD settings used by
 `ida-devices`). Credentials files are gitignored; never commit them.
 
+The `COMPUTER_NAME` environment variable is required and must match the name
+used by the acquisition scripts. If it is missing, the monitor exits with an
+error without collecting or uploading a sample. To configure it, run:
+
+```sh
+python3 set_env.py
+```
+
+Enter `COMPUTER_NAME` as the variable name and the assigned IDA computer name
+as the value. Open a new terminal before testing. On Linux/macOS, `set_env.py`
+also adds the variable at the top of the current user's crontab, so there is
+no need to repeat it in individual cron entries. Use the same user account
+for configuration and scheduling; check the setting with `crontab -l`.
+
 Test without accessing the database, then perform one real upload:
 
 ```sh
@@ -56,16 +70,12 @@ python3 monitor_computer_health.py --dry-run
 python3 monitor_computer_health.py
 ```
 
-The computer name comes from `--computer-name`, then `COMPUTER_NAME`, then
-the OS hostname. Use the same name as the acquisition scripts. Cron does not
-normally load .bashrc, so specify the name explicitly if needed.
-
 For once-per-minute monitoring on Linux, edit the user's crontab with
-`crontab -e`. Replace the example name and absolute paths, including the Python
+`crontab -e`. Replace the example absolute paths, including the Python
 interpreter, with those on the computer:
 
 ```cron
-* * * * * COMPUTER_NAME=lenr /usr/bin/flock -n /tmp/ida-computer-health-$USER.lock /home/cf/ida-scripts/.venv/bin/python /home/cf/ida-scripts/monitor_computer_health.py --quiet
+* * * * * /usr/bin/flock -n /tmp/ida-computer-health-$USER.lock /home/cf/ida-scripts/.venv/bin/python /home/cf/ida-scripts/monitor_computer_health.py --quiet
 ```
 
 By default disk capacity and free space are measured on the filesystem
