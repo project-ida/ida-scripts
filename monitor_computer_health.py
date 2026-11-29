@@ -1,37 +1,34 @@
 #!/usr/bin/env python3
-"""Send one computer health measurement to PostgreSQL, then exit.
+"""Collect and upload one computer health measurement, then exit.
 
-Collect CPU utilisation (one-second sample), total and available RAM,
-total and used swap, total and free disk space, and system boot time.
-Insert one row into the existing computer_health TimescaleDB hypertable.
-No Telegram alerts, table creation, or ida-devices installation are needed.
+Records CPU utilisation (sampled over one second), RAM, swap, disk space
+and system boot time in the existing computer_health PostgreSQL table.
 
-Setup (run from ida-scripts):
+Setup (from the ida-scripts directory):
     python3 -m pip install psutil psycopg2-binary
 
-Copy psql_credentials.py beside this script (the same PGHOST, PGPORT,
-PGDATABASE, PGUSER and PGPASSWORD variables used by ida-devices).
-Credentials files are gitignored; never commit them.
+Place a psql_credentials.py file beside this script, containing PGHOST,
+PGPORT, PGDATABASE, PGUSER and PGPASSWORD. Never commit credentials.
 
-Computer name:
+Set the computer name if not already configured:
     python3 set_env.py
 
-Enter COMPUTER_NAME as the variable name and the existing assigned IDA
-computer name as its value. Open a new terminal before testing. On
-Linux/macOS, set_env.py also adds the variable to the user's crontab.
-The older ida-devices/scripts/set-computer-name.sh only sets .bashrc;
-if the computer was configured using that script, reuse the same name
-with set_env.py so cron can see it. Verify with printenv COMPUTER_NAME
-and crontab -l. Use the same user account for setup and scheduling.
+Enter COMPUTER_NAME as the variable name and the assigned computer name
+as its value. Open a new terminal before testing. On Linux/macOS,
+set_env.py also adds the variable to the user's crontab. Use the same
+user account for configuration and scheduling.
 
-A missing or blank COMPUTER_NAME causes an error and no database write.
-
-Test and run:
+Usage:
     python3 monitor_computer_health.py --dry-run
     python3 monitor_computer_health.py
-    python3 monitor_computer_health.py --path /path/to/data --quiet
 
-Schedule with the existing cross-platform task manager:
+Options:
+    --dry-run       Print measurements without uploading.
+    --quiet, -q     Suppress successful upload messages (errors still printed).
+    --path PATH     Monitor a different filesystem. Defaults to the filesystem
+                    containing this script.
+
+Schedule a task:
     python3 tasks.py add
 
 Example Linux prompts:
@@ -39,32 +36,20 @@ Example Linux prompts:
     Command to run: /usr/bin/python3 /home/username/ida-scripts/monitor_computer_health.py --quiet
     Run how often? (5m, 2h, 1d, 1w): 1m
 
-Replace username with your actual Linux username and adjust the repository
-path if necessary. Use the absolute path to the Python interpreter in which
-the dependencies are installed (for example, the output of which python3
-in the intended Python environment). If using a virtual environment, use
-its Python executable instead of /usr/bin/python3.
-
-Optionally, on Linux, prefix the command with
+Replace username and adjust the paths as necessary. Use the absolute path
+to the Python interpreter with the required dependencies installed.
+On Linux, optionally prefix the command with
 /usr/bin/flock -n /tmp/ida-computer-health-$USER.lock
-to prevent overlapping scheduled runs.
+to prevent overlapping runs. On macOS/Windows, use the appropriate
+absolute paths and ensure COMPUTER_NAME is available to the scheduled task.
 
-On macOS or Windows, use the appropriate absolute Python and script paths.
-On Windows, ensure the scheduled process sees COMPUTER_NAME.
-
-To inspect or change the schedule:
+Manage the task:
     python3 tasks.py list
     python3 tasks.py edit
     python3 tasks.py remove
 
-The default disk path is the directory containing this script. Use --path
-if experimental data are on another filesystem. Timestamps are timezone-aware;
-PostgreSQL displays them in its session timezone (MIT time for experiments).
-The existing hypertable must be created beforehand, with its 30-day retention
-policy managed centrally. Failed uploads exit nonzero and are not buffered or
-retried; the next scheduled run takes a fresh sample. --quiet suppresses
-success messages, not errors. Keep existing disk and memory alerts until
-central alerting has been deployed and tested.
+The script exits with a nonzero status if COMPUTER_NAME is missing or an
+upload fails. Failed measurements are not buffered or retried.
 """
 
 import argparse
