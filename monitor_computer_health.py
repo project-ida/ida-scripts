@@ -1,16 +1,62 @@
 #!/usr/bin/env python3
 """Send one computer health measurement to PostgreSQL, then exit.
 
-Install: python3 -m pip install psutil psycopg2-binary
-Copy the existing psql_credentials.py into ida-scripts (never commit it).
-The computer_health hypertable must already exist.
+Collect CPU utilisation (one-second sample), total and available RAM,
+total and used swap, total and free disk space, and system boot time.
+Insert one row into the existing computer_health TimescaleDB hypertable.
+No Telegram alerts, table creation, or ida-devices installation are needed.
 
-Examples:
+Setup (run from ida-scripts):
+    python3 -m pip install psutil psycopg2-binary
+
+Copy psql_credentials.py beside this script (the same PGHOST, PGPORT,
+PGDATABASE, PGUSER and PGPASSWORD variables used by ida-devices).
+Credentials files are gitignored; never commit them.
+
+Computer name:
+    python3 set_env.py
+
+Enter COMPUTER_NAME as the variable name and the existing assigned IDA
+computer name as its value. Open a new terminal before testing. On
+Linux/macOS, set_env.py also adds the variable to the user's crontab.
+The older ida-devices/scripts/set-computer-name.sh only sets .bashrc;
+if the computer was configured using that script, reuse the same name
+with set_env.py so cron can see it. Verify with printenv COMPUTER_NAME
+and crontab -l. Use the same user account for setup and scheduling.
+
+A missing or blank COMPUTER_NAME causes an error and no database write.
+
+Test and run:
     python3 monitor_computer_health.py --dry-run
+    python3 monitor_computer_health.py
     python3 monitor_computer_health.py --path /path/to/data --quiet
 
-COMPUTER_NAME is required. Run set_env.py to configure it persistently,
-including in the user's crontab. See README.md for a cron example.
+Schedule with the existing cross-platform task manager:
+    python3 tasks.py add
+
+Example Linux prompts (adjust the absolute paths and interpreter):
+    Task name: computer_health
+    Command to run: /usr/bin/flock -n /tmp/ida-computer-health-$USER.lock /home/cf/ida-scripts/.venv/bin/python /home/cf/ida-scripts/monitor_computer_health.py --quiet
+    Run how often? (5m, 2h, 1d, 1w): 1m
+
+The Python interpreter must be the one with the dependencies installed.
+The optional Linux flock wrapper avoids overlapping scheduled runs.
+On Windows, use the absolute Windows Python and script paths instead,
+without flock, and ensure the scheduled process sees COMPUTER_NAME.
+
+To inspect or change the schedule:
+    python3 tasks.py list
+    python3 tasks.py edit
+    python3 tasks.py remove
+
+The default disk path is the directory containing this script. Use --path
+if experimental data are on another filesystem. Timestamps are timezone-aware;
+PostgreSQL displays them in its session timezone (MIT time for experiments).
+The existing hypertable must be created beforehand, with its 30-day retention
+policy managed centrally. Failed uploads exit nonzero and are not buffered or
+retried; the next scheduled run takes a fresh sample. --quiet suppresses
+success messages, not errors. Keep existing disk and memory alerts until
+central alerting has been deployed and tested.
 """
 
 import argparse
