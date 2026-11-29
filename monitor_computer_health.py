@@ -7,12 +7,10 @@ The computer_health hypertable must already exist.
 
 Examples:
     python3 monitor_computer_health.py --dry-run
-    python3 monitor_computer_health.py --computer-name lenr
     python3 monitor_computer_health.py --path /path/to/data --quiet
 
-Cron: use an absolute Python path and script path; set COMPUTER_NAME in the
-crontab if the IDA name differs from the operating system hostname. Cron may
-not load .bashrc. See README.md for an example.
+COMPUTER_NAME is required. Run set_env.py to configure it persistently,
+including in the user's crontab. See README.md for a cron example.
 """
 
 import argparse
@@ -21,7 +19,6 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
-import socket
 import sys
 
 import psutil
@@ -95,10 +92,6 @@ def insert_metrics(metrics):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
-        "--computer-name", default=None,
-        help="IDA computer name (default: COMPUTER_NAME, then OS hostname)",
-    )
-    parser.add_argument(
         "--path", type=Path, default=SCRIPT_DIR,
         help="Path on the filesystem to monitor (default: script directory)",
     )
@@ -111,8 +104,14 @@ def main(argv=None):
         help="Suppress success messages; errors still go to stderr",
     )
     args = parser.parse_args(argv)
-    computer_name = (args.computer_name or os.getenv("COMPUTER_NAME", "")).strip()
-    computer_name = computer_name or socket.gethostname()
+    computer_name = os.getenv("COMPUTER_NAME", "").strip()
+    if not computer_name:
+        print("ERROR: COMPUTER_NAME environment variable not set.", file=sys.stderr)
+        print(f\'Run: "{sys.executable}" "{SCRIPT_DIR / "set_env.py"}"\', file=sys.stderr)
+        print("Enter COMPUTER_NAME as the variable name and the assigned IDA "
+              "computer name as its value. Open a new terminal before retrying.",
+              file=sys.stderr)
+        return 1
 
     try:
         disk_path = args.path.expanduser().resolve(strict=True)
