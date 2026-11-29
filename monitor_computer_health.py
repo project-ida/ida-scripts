@@ -107,7 +107,7 @@ def main(argv=None):
     computer_name = os.getenv("COMPUTER_NAME", "").strip()
     if not computer_name:
         print("ERROR: COMPUTER_NAME environment variable not set.", file=sys.stderr)
-        print(f\'Run: "{sys.executable}" "{SCRIPT_DIR / "set_env.py"}"\', file=sys.stderr)
+        print(f'Run: "{sys.executable}" "{SCRIPT_DIR / "set_env.py"}"', file=sys.stderr)
         print("Enter COMPUTER_NAME as the variable name and the assigned IDA "
               "computer name as its value. Open a new terminal before retrying.",
               file=sys.stderr)
