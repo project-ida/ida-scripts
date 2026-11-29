@@ -34,15 +34,23 @@ Test and run:
 Schedule with the existing cross-platform task manager:
     python3 tasks.py add
 
-Example Linux prompts (adjust the absolute paths and interpreter):
+Example Linux prompts:
     Task name: computer_health
-    Command to run: /usr/bin/flock -n /tmp/ida-computer-health-$USER.lock /home/cf/ida-scripts/.venv/bin/python /home/cf/ida-scripts/monitor_computer_health.py --quiet
+    Command to run: /usr/bin/python3 /home/username/ida-scripts/monitor_computer_health.py --quiet
     Run how often? (5m, 2h, 1d, 1w): 1m
 
-The Python interpreter must be the one with the dependencies installed.
-The optional Linux flock wrapper avoids overlapping scheduled runs.
-On Windows, use the absolute Windows Python and script paths instead,
-without flock, and ensure the scheduled process sees COMPUTER_NAME.
+Replace username with your actual Linux username and adjust the repository
+path if necessary. Use the absolute path to the Python interpreter in which
+the dependencies are installed (for example, the output of which python3
+in the intended Python environment). If using a virtual environment, use
+its Python executable instead of /usr/bin/python3.
+
+Optionally, on Linux, prefix the command with
+/usr/bin/flock -n /tmp/ida-computer-health-$USER.lock
+to prevent overlapping scheduled runs.
+
+On macOS or Windows, use the appropriate absolute Python and script paths.
+On Windows, ensure the scheduled process sees COMPUTER_NAME.
 
 To inspect or change the schedule:
     python3 tasks.py list
