@@ -96,7 +96,9 @@ def collect_metrics(computer_name, disk_path):
         "swap_used_bytes": swap.used,
         "disk_total_bytes": disk.total,
         "disk_free_bytes": disk.free,
-        "boot_time": datetime.fromtimestamp(psutil.boot_time(), timezone.utc),
+        "boot_time": datetime.fromtimestamp(
+            psutil.boot_time(), timezone.utc
+        ).replace(microsecond=0),
     }
 
 
