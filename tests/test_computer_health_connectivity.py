@@ -162,13 +162,14 @@ class ComputerHealthConnectivityTests(unittest.TestCase):
         command_results = [
             subprocess.TimeoutExpired(disable, monitor.WIFI_COMMAND_TIMEOUT),
             subprocess.CalledProcessError(1, enable, stderr="permission denied"),
+            subprocess.CalledProcessError(1, enable, stderr="permission denied"),
             subprocess.CompletedProcess(enable, 0),
         ]
         state_path = self.directory / "wifi-state.json"
         probes = ["offline", "offline", None, "offline", "offline"]
         with (
             patch.object(monitor, "internet_check_error", side_effect=probes),
-            patch.object(monitor, "upload_metrics", return_value=True),
+            patch.object(monitor, "upload_metrics", return_value=True) as upload,
             patch.object(monitor.subprocess, "run", side_effect=command_results) as command,
             redirect_stdout(None),
             redirect_stderr(None),
@@ -178,10 +179,13 @@ class ComputerHealthConnectivityTests(unittest.TestCase):
             state = monitor.read_wifi_state(state_path)
             self.assertEqual(state.pending_adapter, self.adapter)
             self.assertEqual(self.tick(2), 0)
+            self.assertEqual(monitor.read_wifi_state(state_path).pending_adapter, self.adapter)
+            upload.assert_called_with(self.metrics, health_only=False, restart_anydesk_on_failure=False)
+            self.assertEqual(self.tick(3), 0)
             self.assertIsNone(monitor.read_wifi_state(state_path).pending_adapter)
-            for minute in (3, 5, 6):
+            for minute in (4, 5, 6):
                 self.assertEqual(self.tick(minute), 0)
-        self.assertEqual([item.args[0] for item in command.call_args_list], [disable, enable, enable])
+        self.assertEqual([item.args[0] for item in command.call_args_list], [disable, enable, enable, enable])
         self.assertTrue(all(item.kwargs["timeout"] == monitor.WIFI_COMMAND_TIMEOUT
                             for item in command.call_args_list))
         self.assertEqual(monitor.read_wifi_state(state_path).last_attempt, state.last_attempt)

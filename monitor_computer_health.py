@@ -78,10 +78,11 @@ It confirms a failed check on the next tick, regardless of PostgreSQL
 availability. Each invocation attempts the health upload before any Wi-Fi
 cycle. A local lock and a persistent 15-minute cooldown guard Wi-Fi cycles.
 The two HTTPS probes have up to eight seconds in total, and the upload has
-up to twelve seconds on a recovery tick. Each Wi-Fi command gets five
+up to twelve seconds before a Wi-Fi cycle. Each Wi-Fi command gets five
 seconds, with a two-second hold between disabling and enabling. The next
-tick verifies connectivity. If enabling failed, the next tick retries that
-command and verifies later.
+tick verifies connectivity. If enabling failed, the next tick can report
+the AnyDesk ID and retries enabling Wi-Fi before verifying connectivity
+on a later tick.
 
 Wi-Fi recovery is enabled by default. Windows and macOS use the Wi-Fi adapter
 when discovery finds exactly one. Discovery runs only when a reset is due
@@ -149,10 +150,10 @@ AnyDesk recovery
 
 On Linux with systemd and on Windows, a failed AnyDesk ID lookup after a
 successful health upload can trigger a service restart and a second lookup.
-AnyDesk uses its own 10-minute cooldown and waits through Wi-Fi recovery and
-verification. Uploads with AnyDesk work have a 30-second budget. The service
-restart gets up to 12 seconds and can disconnect active sessions. Dry runs
-and --no-restart-anydesk skip service recovery.
+AnyDesk uses its own 10-minute cooldown. Service restarts wait through Wi-Fi
+recovery and verification. Uploads with AnyDesk work have a 30-second budget.
+The service restart gets up to 12 seconds and can disconnect active sessions.
+Dry runs and --no-restart-anydesk skip service recovery.
 
 AnyDesk restart permissions for Linux cron
 
@@ -834,8 +835,9 @@ def upload_with_wifi_checks(metrics, adapter, restart_anydesk_on_failure, minute
             log_event(computer_name, f"Internet monitoring failed ({exc}).")
 
         try:
+            # An enable retry can persist across many ticks. Keep the ID lookup eligible.
             return upload_metrics(
-                metrics, health_only=action is not None,
+                metrics, health_only=action == "cycle",
                 restart_anydesk_on_failure=restart_anydesk_on_failure and not reconnecting and action is None,
             )
         finally:
