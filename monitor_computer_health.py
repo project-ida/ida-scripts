@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Collect and upload one computer health measurement, then exit.
+r"""Collect and upload one computer health measurement, then exit.
 
 Records CPU utilisation (sampled over one second), RAM, swap, disk space
 and system boot time in the existing computer_health PostgreSQL table.
@@ -33,23 +33,72 @@ Options:
     --quiet, -q     Suppress successful upload messages (errors still printed).
     --path PATH     Monitor a different filesystem. Defaults to the filesystem
                     containing this script.
+    --no-restart-anydesk
+                    Skip service recovery after a failed AnyDesk ID lookup.
 
-Schedule a task:
-    python3 tasks.py add
+Create the scheduled task with python3 tasks.py add on Linux/macOS.
+On Windows, run python tasks.py add.
 
 Example Linux prompts:
     Task name: computer_health
     Command to run: /usr/bin/python3 /home/username/ida-scripts/monitor_computer_health.py --quiet
     Run how often? (5m, 2h, 1d, 1w): 1m
 
-Replace username and adjust the paths as necessary. Use the absolute path
-to the Python interpreter with the required dependencies installed.
-On Linux, optionally prefix the command with
-/usr/bin/flock -n /tmp/ida-computer-health-$USER.lock
-to prevent overlapping runs. On macOS/Windows, use the appropriate
-absolute paths and ensure COMPUTER_NAME is available to the scheduled task.
+Example Windows prompts:
+    Task name: computer_health
+    Command to run: pythonw "C:\Users\username\ida-scripts\monitor_computer_health.py" --quiet
+    Run how often? (5m, 2h, 1d, 1w): 1m
 
-Manage the task:
+Adjust the script path to match your checkout. Use the Python installation
+with the required dependencies. On Linux/macOS, specify the absolute path
+to its interpreter. On Windows, pythonw runs the monitor without a console
+window.
+On Linux, optionally prefix the scheduled command with
+/usr/bin/flock -n /tmp/ida-computer-health-$USER.lock
+to prevent overlapping runs.
+
+On Linux with systemd and on Windows, the normal upload retries a failed Anydesk ID
+lookup once after restarting the installed AnyDesk service. A restart can
+disconnect active sessions. The monitor limits recovery attempts to one per
+10 minutes per user. Dry runs and --no-restart-anydesk skip recovery.
+
+AnyDesk restart permissions for Linux cron
+
+Open the sudoers drop-in as an administrator.
+    sudo visudo -f /etc/sudoers.d/ida-anydesk
+
+Add this rule using the name of the account that owns the cron job and the
+path to systemctl on that machine.
+    username ALL=(root) NOPASSWD: /usr/bin/systemctl restart anydesk.service
+
+If needed, run id -un as the cron user to check the name and run
+command -v systemctl to check the path. The monitor runs under the cron
+account and uses sudo -n for just the AnyDesk restart.
+
+AnyDesk restart permissions for Windows Task Scheduler
+
+From normal PowerShell as the scheduled account, check membership in the
+local Administrators group.
+    whoami /groups | Select-String -SimpleMatch 'S-1-5-32-544'
+
+Group used for deny only means the account is a member and this window uses
+limited privileges. If the account is a member, open Administrator PowerShell
+and approve the Windows prompt.
+    Start-Process powershell.exe -Verb RunAs
+
+In the Administrator window, open Task Scheduler.
+    taskschd.msc
+
+In Task Scheduler Library, open computer_health Properties and select General.
+Keep Run only when user is logged on selected for the interactive task. Check
+Run with highest privileges and click OK. Verify the new run level.
+    (Get-ScheduledTask -TaskName 'computer_health').Principal | Format-List UserId, RunLevel, LogonType
+
+Expect RunLevel Highest and LogonType Interactive for this setup. A standard
+account needs service-specific start and stop permissions. A portable client
+can report its ID through the running process or PATH.
+
+Manage the task with these commands. Use python on Windows.
     python3 tasks.py list
     python3 tasks.py edit
     python3 tasks.py remove
@@ -62,6 +111,7 @@ or retried.
 import argparse
 from contextlib import closing
 from datetime import datetime, timezone
+import errno
 import json
 import os
 from pathlib import Path
@@ -69,10 +119,13 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 
 import psutil
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+ANYDESK_SERVICE = "anydesk.service"
+ANYDESK_RESTART_COOLDOWN_SECONDS = 10 * 60
 
 INSERT_SQL = """
 INSERT INTO computer_health (
@@ -122,7 +175,7 @@ def collect_metrics(computer_name, disk_path):
     }
 
 
-def find_windows_anydesk_executable():
+def find_windows_anydesk():
     try:
         services = [
             service
@@ -145,7 +198,7 @@ def find_windows_anydesk_executable():
                 continue
             executable = Path(match[1] or match[2])
             if executable.is_absolute() and executable.is_file():
-                return str(executable)
+                return str(executable), service
         except (OSError, psutil.Error):
             continue
 
@@ -153,38 +206,189 @@ def find_windows_anydesk_executable():
         for process in psutil.process_iter(["name", "exe"]):
             name = (process.info["name"] or "").casefold()
             if name == "anydesk.exe" and process.info["exe"]:
-                return process.info["exe"]
+                return process.info["exe"], None
     except (OSError, psutil.Error):
         pass
 
-    return shutil.which("AnyDesk.exe")
+    return shutil.which("AnyDesk.exe"), None
 
 
-def read_anydesk_address(computer_name):
+def lookup_anydesk_address(executable, computer_name, *, report_invalid=False):
+    creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     try:
-        if sys.platform == "win32":
-            executable = find_windows_anydesk_executable()
-        else:
-            executable = shutil.which("anydesk")
-        if not executable:
-            return None
-
         result = subprocess.run(
             [executable, "--get-id"], stdin=subprocess.DEVNULL,
             capture_output=True, check=True,
             encoding="ascii", errors="replace", timeout=5,
+            creationflags=creationflags,
         )
-    except (OSError, psutil.Error, subprocess.SubprocessError) as exc:
+    except subprocess.SubprocessError as exc:
         print(f"{computer_name}: AnyDesk lookup failed: {exc}", file=sys.stderr)
         return None
 
     address = result.stdout.strip().replace(" ", "")
     if re.fullmatch(r"[0-9]{9,10}", address):
         return address
+    if report_invalid:
+        print(f"{computer_name}: AnyDesk lookup returned no valid ID", file=sys.stderr)
     return None
 
 
-def insert_metrics(metrics):
+def linux_anydesk_restart_command():
+    systemctl = shutil.which("systemctl")
+    if not systemctl:
+        raise RuntimeError("systemctl is unavailable")
+    unit = subprocess.run(
+        [systemctl, "show", "-p", "LoadState", "--value", ANYDESK_SERVICE],
+        stdin=subprocess.DEVNULL, capture_output=True, check=True,
+        text=True, errors="replace", timeout=5,
+    )
+    load_state = unit.stdout.strip()
+    if load_state != "loaded":
+        raise RuntimeError(f"{ANYDESK_SERVICE} load state is {load_state or 'unknown'}")
+
+    command = [systemctl, "restart", ANYDESK_SERVICE]
+    if os.geteuid() != 0:
+        command = ["sudo", "-n", "--", *command]
+    return command
+
+
+def check_windows_service_restart_access(service_name):
+    import ctypes
+    from ctypes import wintypes
+
+    # Request both rights on the same handle before asking PowerShell to stop the service.
+    SC_MANAGER_CONNECT = 0x0001
+    SERVICE_START = 0x0010
+    SERVICE_STOP = 0x0020
+    api = ctypes.WinDLL("Advapi32", use_last_error=True)
+    api.OpenSCManagerW.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD)
+    api.OpenSCManagerW.restype = wintypes.HANDLE
+    api.OpenServiceW.argtypes = (wintypes.HANDLE, wintypes.LPCWSTR, wintypes.DWORD)
+    api.OpenServiceW.restype = wintypes.HANDLE
+    api.CloseServiceHandle.argtypes = (wintypes.HANDLE,)
+    api.CloseServiceHandle.restype = wintypes.BOOL
+
+    manager = api.OpenSCManagerW(None, None, SC_MANAGER_CONNECT)
+    if not manager:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        service = api.OpenServiceW(manager, service_name, SERVICE_START | SERVICE_STOP)
+        if not service:
+            raise ctypes.WinError(ctypes.get_last_error())
+        api.CloseServiceHandle(service)
+    finally:
+        api.CloseServiceHandle(manager)
+
+
+def windows_anydesk_restart_command(service, service_name):
+    if service.start_type() == "disabled":
+        raise RuntimeError(f"{service_name} has a disabled startup type")
+    check_windows_service_restart_access(service_name)
+
+    system_root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+    powershell = system_root / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    environment = os.environ.copy()
+    environment["IDA_ANYDESK_SERVICE"] = service_name
+    command = [
+        str(powershell), "-NoProfile", "-NonInteractive", "-Command",
+        "Get-Service -Name ([System.Management.Automation.WildcardPattern]::Escape($env:IDA_ANYDESK_SERVICE)) "
+        "-ErrorAction Stop | "
+        "Restart-Service -ErrorAction Stop -Confirm:$false",
+    ]
+    return command, environment
+
+
+def lock_restart_attempt(attempt):
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            attempt.seek(0)
+            msvcrt.locking(attempt.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(attempt, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        if exc.errno in (errno.EACCES, errno.EAGAIN):
+            return False
+        raise
+    return True
+
+
+def restart_anydesk_service(computer_name, windows_service):
+    try:
+        if windows_service is not None:
+            state_home = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+        else:
+            state_home = Path.home() / ".local" / "state"
+        attempt_path = state_home / "ida-scripts" / "anydesk-restart"
+        attempt_path.parent.mkdir(parents=True, exist_ok=True)
+        with attempt_path.open("a", encoding="ascii") as attempt:
+            if not lock_restart_attempt(attempt):
+                return False
+
+            # A nonempty file's modification time records the last attempt.
+            state = os.fstat(attempt.fileno())
+            elapsed = time.time() - state.st_mtime
+            if state.st_size and 0 <= elapsed < ANYDESK_RESTART_COOLDOWN_SECONDS:
+                return False
+
+            # Record the attempt first so timeouts and failures also respect the cooldown.
+            attempt.truncate(0)
+            attempt.write(datetime.now(timezone.utc).isoformat() + "\n")
+            attempt.flush()
+
+            if windows_service is not None:
+                service_name = windows_service.name()
+                command, environment = windows_anydesk_restart_command(windows_service, service_name)
+                run_options = {
+                    "env": environment, "creationflags": subprocess.CREATE_NO_WINDOW, "timeout": 60,
+                }
+            else:
+                service_name = ANYDESK_SERVICE
+                command = linux_anydesk_restart_command()
+                run_options = {"timeout": 30}
+            print(f"{computer_name}: Restarting {service_name} after a failed ID lookup", file=sys.stderr)
+            subprocess.run(
+                command, stdin=subprocess.DEVNULL, capture_output=True, check=True,
+                text=True, errors="replace", **run_options,
+            )
+    except (OSError, RuntimeError, psutil.Error, subprocess.SubprocessError) as exc:
+        detail = str(exc)
+        if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
+            detail = exc.stderr.strip() or detail
+        print(f"{computer_name}: AnyDesk restart failed: {detail}", file=sys.stderr)
+        return False
+    return True
+
+
+def read_anydesk_address(computer_name, *, restart_on_failure=False):
+    try:
+        windows_service = None
+        if sys.platform == "win32":
+            executable, windows_service = find_windows_anydesk()
+        else:
+            executable = shutil.which("anydesk")
+        if not executable:
+            return None
+
+        recovery_enabled = restart_on_failure and (
+            sys.platform.startswith("linux") or windows_service is not None
+        )
+        address = lookup_anydesk_address(executable, computer_name, report_invalid=recovery_enabled)
+        if address is None and recovery_enabled and restart_anydesk_service(computer_name, windows_service):
+            address = lookup_anydesk_address(executable, computer_name, report_invalid=True)
+            if address is not None:
+                print(f"{computer_name}: AnyDesk ID lookup recovered after restart", file=sys.stderr)
+        return address
+    except (OSError, psutil.Error) as exc:
+        print(f"{computer_name}: AnyDesk lookup failed: {exc}", file=sys.stderr)
+        return None
+
+
+def insert_metrics(metrics, *, restart_anydesk_on_failure=True):
     # Import only for real uploads; dry runs need neither credentials nor a driver.
     import psycopg2
 
@@ -196,8 +400,8 @@ def insert_metrics(metrics):
             "PGHOST, PGPORT, PGDATABASE, PGUSER and PGPASSWORD."
         ) from exc
 
-    # One attempt per invocation. A failed upload is left as a missing sample;
-    # the next scheduled invocation will collect a fresh measurement.
+    # One health upload attempt per invocation. The next scheduled invocation
+    # collects a fresh measurement if this upload fails.
     with closing(psycopg2.connect(
         host=PGHOST,
         port=PGPORT,
@@ -212,7 +416,7 @@ def insert_metrics(metrics):
                 cursor.execute(INSERT_SQL, metrics)
 
         computer_name = metrics["computer_name"]
-        address = read_anydesk_address(computer_name)
+        address = read_anydesk_address(computer_name, restart_on_failure=restart_anydesk_on_failure)
         if address is None:
             return
 
@@ -238,6 +442,15 @@ def main(argv=None):
         "--quiet", "-q", action="store_true",
         help="Suppress success messages; errors still go to stderr",
     )
+    parser.add_argument(
+        "--no-restart-anydesk", dest="restart_anydesk_on_failure", action="store_false",
+        help="Skip service recovery after a failed AnyDesk ID lookup",
+    )
+    # Accept the old flag so scheduled commands using it still start.
+    parser.add_argument(
+        "--restart-anydesk-on-failure", dest="restart_anydesk_on_failure", action="store_true",
+        help=argparse.SUPPRESS,
+    )
     args = parser.parse_args(argv)
     computer_name = os.getenv("COMPUTER_NAME", "").strip()
     if not computer_name:
@@ -255,7 +468,7 @@ def main(argv=None):
             metrics["anydesk_address"] = read_anydesk_address(computer_name)
             print(json.dumps(metrics, default=lambda dt: dt.isoformat(), indent=2))
         else:
-            insert_metrics(metrics)
+            insert_metrics(metrics, restart_anydesk_on_failure=args.restart_anydesk_on_failure)
             if not args.quiet:
                 print(f"{metrics['time'].isoformat()} | {computer_name}: health measurement uploaded")
         return 0
