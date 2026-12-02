@@ -53,6 +53,14 @@ Adjust the script path to match your checkout. Use the Python installation
 with the required dependencies. On Linux/macOS, specify the absolute path
 to its interpreter. On Windows, pythonw runs the monitor without a console
 window.
+
+To locate pythonw.exe, run this in PowerShell as the scheduled account.
+    Get-Command pythonw.exe -All | Select-Object -ExpandProperty Source
+
+Choose the executable from the Python installation with the required
+dependencies. If the task has trouble finding that executable, use its full
+path in the Program/script field in Task Scheduler.
+
 On Linux, optionally prefix the scheduled command with
 /usr/bin/flock -n /tmp/ida-computer-health-$USER.lock
 to prevent overlapping runs.
