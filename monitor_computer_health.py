@@ -37,7 +37,7 @@ Options:
                     Skip service recovery after a failed AnyDesk ID lookup.
 
 Create the scheduled task with python3 tasks.py add on Linux/macOS.
-On Windows, run python tasks.py add.
+On Windows, run python3 tasks.py add.
 
 Example Linux prompts:
     Task name: computer_health
