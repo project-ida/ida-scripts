@@ -1,6 +1,11 @@
 # ida-scripts
 A collection of scripts that don't yet require their own repository
 
+## Computer health monitoring
+
+Setup, scheduling, and recovery permissions are documented in
+[monitor_computer_health.py](monitor_computer_health.py).
+
 ## ROOT downloads for notebooks
 
 `app_plot_waveforms.py` also serves original ROOT files through:

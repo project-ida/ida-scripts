@@ -1,34 +1,43 @@
 #!/usr/bin/env python3
 r"""Collect and upload one computer health measurement, then exit.
 
-Records CPU utilisation (sampled over one second), RAM, swap, disk space
-and system boot time in the existing computer_health PostgreSQL table.
-When a local AnyDesk ID is available, updates the computers table in a
-separate transaction after saving the health measurement. Windows discovers
-AnyDesk from its service or a running client, with PATH as a fallback.
-On Linux, the anydesk command is located on PATH.
+Records CPU, RAM, swap, disk space, and boot time in computer_health.
+When available, reports the local AnyDesk ID in computers.
 
-Setup (from the ida-scripts directory):
-    python3 -m pip install psutil psycopg2-binary
+Install dependencies for the Python interpreter that will run the task.
+For system Python on Raspberry Pi OS or Debian, use the distro packages.
+
+    sudo apt install python3-psutil python3-psycopg2
+
+On Windows or in an activated virtual environment, use pip.
+
+    python -m pip install psutil psycopg2-binary
 
 Place a psql_credentials.py file beside this script, containing PGHOST,
 PGPORT, PGDATABASE, PGUSER and PGPASSWORD. Never commit credentials.
 For AnyDesk reporting, the database role needs the INSERT, UPDATE and SELECT
 privileges used by the upsert on computers.
 
-Set the computer name if not already configured:
+From the ida-scripts directory, set the computer name if needed.
+
     python3 set_env.py
 
-Enter COMPUTER_NAME as the variable name and the assigned computer name
-as its value. Open a new terminal before testing. On Linux/macOS,
-set_env.py also adds the variable to the user's crontab. Use the same
-user account for configuration and scheduling.
+On Windows, run python set_env.py. Enter COMPUTER_NAME as the variable name
+and the assigned computer name as its value. Open a new terminal before
+testing. On Linux/macOS, set_env.py also adds the variable to the user's
+crontab. Use the same user account for configuration and scheduling.
 
-Usage:
+Test the readings with a dry run, then run the monitor once to test the
+database upload. Use python for these manual commands on Windows.
+
     python3 monitor_computer_health.py --dry-run
     python3 monitor_computer_health.py
 
-Options:
+After scheduling, check that computer_health.time advances. On hosts
+reporting AnyDesk, also check computers.anydesk_updated_at.
+
+Options
+
     --dry-run       Read-only. Print measurements and the detected AnyDesk ID.
     --quiet, -q     Suppress successful upload messages (errors still printed).
     --path PATH     Monitor a different filesystem. Defaults to the filesystem
@@ -41,160 +50,122 @@ Options:
                     Override the automatic adapter with a Windows adapter
                     name or macOS Wi-Fi device.
 
-Create the scheduled task with python3 tasks.py add on Linux/macOS.
-On Windows, run python3 tasks.py add.
+Scheduling
 
-Example Linux prompts:
+On Linux/macOS, run python3 tasks.py add. Adjust both paths for the
+interpreter with the required dependencies and the location of your checkout.
+
     Task name: computer_health
     Command to run: /usr/bin/python3 /home/username/ida-scripts/monitor_computer_health.py --quiet
     Run how often? (5m, 2h, 1d, 1w): 1m
 
-Example Windows prompts:
-    Task name: computer_health
-    Command to run: pythonw "C:\Users\username\ida-scripts\monitor_computer_health.py" --quiet
-    Run how often? (5m, 2h, 1d, 1w): 1m
+On Windows, use the full path to pythonw.exe from the Python installation
+that passed the upload test. From the ida-scripts folder in PowerShell,
+generate the task command with both paths quoted.
 
-Adjust the script path to match your checkout. Use the Python installation
-with the required dependencies. On Linux/macOS, specify the absolute path
-to its interpreter. On Windows, pythonw runs the monitor without a console
-window.
+    $pythonw = (Get-Item -LiteralPath (Join-Path (Split-Path -Parent (python -c "import sys; print(sys.executable)")) 'pythonw.exe') -ErrorAction Stop).FullName; '"{0}" "{1}" --quiet' -f $pythonw, (Resolve-Path .\monitor_computer_health.py -ErrorAction Stop).Path
 
-To locate pythonw.exe, run this in PowerShell as the scheduled account.
-    Get-Command pythonw.exe -All | Select-Object -ExpandProperty Source
-
-Choose the executable from the Python installation with the required
-dependencies. If the task has trouble finding that executable, use its full
-path in the Program/script field in Task Scheduler.
-
-On Linux, optionally prefix the scheduled command with
-/usr/bin/flock -n /tmp/ida-computer-health-$USER.lock
-to prevent overlapping runs.
+Run python tasks.py add as the scheduled account. Name the task
+computer_health, paste the generated command at the Command to run prompt,
+and set the interval to 1m. pythonw.exe runs the monitor without a console.
 
 Internet monitoring and Wi-Fi recovery
 
-Keep the computer_health task at 1m. The script checks internet access every
-five minutes using Google and Cloudflare HTTPS probes. Either probe can pass.
-It confirms a failed check on the next tick, regardless of PostgreSQL
-availability. Each invocation attempts the health upload before any Wi-Fi
-cycle. A local lock and a persistent 15-minute cooldown guard Wi-Fi cycles.
-The two HTTPS probes have up to eight seconds in total, and the upload has
-up to twelve seconds before a Wi-Fi cycle. Each Wi-Fi command gets five
-seconds, with a two-second hold between disabling and enabling. The next
-tick verifies connectivity. If enabling failed, the next tick can report
-the AnyDesk ID and retries enabling Wi-Fi before verifying connectivity
-on a later tick.
-
-Wi-Fi recovery is enabled by default. Windows and macOS use the Wi-Fi adapter
-when discovery finds exactly one. Discovery runs only when a reset is due
-and gets up to five seconds. To opt out or select a specific adapter, edit
-the existing task with tasks.py edit for cron or change its action in Windows
-Task Scheduler. An enable retry can finish a cycle already started.
-
-    Any platform   --no-restart-wifi
-    macOS override --wifi-adapter en0
-    Windows override --wifi-adapter "Wi-Fi 2"
+The task checks internet access every five minutes. After two failed checks
+it can cycle Wi-Fi. Add --no-restart-wifi to the task command to disable
+automatic Wi-Fi cycling.
 
 Wi-Fi permissions for Linux cron
 
-Linux uses NetworkManager. Log in as the user who runs the cron task and
-run these commands to check the username, task, and Wi-Fi permission.
+For automatic Wi-Fi recovery with NetworkManager, run this one-time command
+from the cron user's shell. It uses sudo to install a Polkit rule that grants
+that account the Wi-Fi toggle permission.
 
-    id -un
-    crontab -l | grep -F monitor_computer_health.py
-    nmcli general permissions | grep -F org.freedesktop.NetworkManager.enable-disable-wifi
+    ( wifi_cron_user=$(id -un) && wifi_cron_uid=$(id -u) && wifi_rule_file=$(mktemp) && trap 'rm -f "$wifi_rule_file"' EXIT && python3 -c 'import json, sys; print("polkit.addRule(function(action, subject) { if (action.id === \"org.freedesktop.NetworkManager.enable-disable-wifi\" && subject.user === %s) { return polkit.Result.YES; } });" % json.dumps(sys.argv[1]))' "$wifi_cron_user" > "$wifi_rule_file" && sudo install -C -m 0644 "$wifi_rule_file" "/etc/polkit-1/rules.d/49-ida-wifi-$wifi_cron_uid.rules" )
 
-If the permission line ends in yes, start with the existing permissions.
-If it ends in auth or no, add the one-time permission rule below. Use the
-same rule if your terminal reports yes and a scheduled reset logs an
-authorization error. Check the log under the cron user's account.
+The installer is quiet on success. Verify the permission from the same shell.
 
-    tail -n 30 ~/.local/state/ida-scripts/computer_health.log
+    sudo systemd-run --quiet --pipe --collect --uid="$(id -un)" \
+        /usr/bin/nmcli general permissions |
+        grep -F org.freedesktop.NetworkManager.enable-disable-wifi
 
-If the grant is needed, open this file as an administrator.
-
-    sudoedit /etc/polkit-1/rules.d/49-ida-wifi.rules
-
-Add the rule below and replace YOUR_CRON_USER with the login name shown by
-id -un. Save it and rerun the permission check as that user.
-
-    polkit.addRule(function(action, subject) {
-        if (action.id === "org.freedesktop.NetworkManager.enable-disable-wifi" &&
-            subject.user === "YOUR_CRON_USER") {
-            return polkit.Result.YES;
-        }
-    });
-
-This grants the Wi-Fi toggle to that user. The separate sudo rule below
-covers restarting the AnyDesk service.
+The permission line should end in yes.
 
 Wi-Fi permissions for macOS
 
 Find the Wi-Fi device with /usr/sbin/networksetup -listallhardwareports.
 Use an account that can run networksetup -setairportpower without a prompt.
 
-Wi-Fi permissions for Windows Task Scheduler
+Recovery log
 
-Wi-Fi reset needs an administrator account with Run with highest privileges
-selected for computer_health. If you already set up that task this way for
-AnyDesk, the existing elevation covers Wi-Fi resets too. To verify or set
-it, follow the Windows AnyDesk permission steps below.
-
-Find the adapter name with netsh interface show interface. In the task's
-Conditions tab, allow it to start when the network is unavailable.
-
-Recovery events, including elapsed time, go to computer_health.log in
+The monitor writes recovery events and upload worker failures to
+computer_health.log under the scheduled account's
 %LOCALAPPDATA%\ida-scripts on Windows or ~/.local/state/ida-scripts elsewhere.
-Read the log under the task's account, including when the task uses pythonw.
 
 AnyDesk recovery
 
-On Linux with systemd and on Windows, a failed AnyDesk ID lookup after a
-successful health upload can trigger a service restart and a second lookup.
-AnyDesk uses its own 10-minute cooldown. Service restarts wait through Wi-Fi
-recovery and verification. Uploads with AnyDesk work have a 30-second budget.
-The service restart gets up to 12 seconds and can disconnect active sessions.
-Dry runs and --no-restart-anydesk skip service recovery.
+On Linux with systemd and on Windows, a failed ID lookup can trigger an
+AnyDesk restart. This can disconnect active sessions. Add
+--no-restart-anydesk to the task command to disable service recovery.
 
 AnyDesk restart permissions for Linux cron
 
-Open the sudoers drop-in as an administrator.
-    sudo visudo -f /etc/sudoers.d/ida-anydesk
+From the cron user's shell, paste this whole command to grant passwordless
+permission to restart anydesk.service.
 
-Add this rule using the name of the account that owns the cron job and the
-path to systemctl on that machine.
-    username ALL=(root) NOPASSWD: /usr/bin/systemctl restart anydesk.service
+    (
+        set -e
+        anydesk_cron_user=$(id -un)
+        anydesk_cron_uid=$(id -u)
+        anydesk_systemctl=/usr/bin/systemctl
+        if [ ! -x "$anydesk_systemctl" ]; then
+            anydesk_systemctl=/bin/systemctl
+        fi
+        if [ ! -x "$anydesk_systemctl" ]; then
+            printf '%s\n' 'Could not find systemctl in /usr/bin or /bin.' >&2
+            exit 1
+        fi
+        case "$anydesk_cron_user" in
+            ''|[!a-z_]*|*[!a-zA-Z0-9_.-]*) anydesk_subject="#$anydesk_cron_uid" ;;
+            *) anydesk_subject="$anydesk_cron_user" ;;
+        esac
+        anydesk_rule="/etc/sudoers.d/ida-anydesk-$anydesk_cron_uid"
+        anydesk_stage=$(sudo mktemp "$anydesk_rule.XXXXXXXX")
+        trap 'if [ -n "$anydesk_stage" ]; then sudo rm -f -- "$anydesk_stage"; fi' EXIT
+        printf '%s ALL=(root) NOPASSWD: %s restart anydesk.service\n' \
+            "$anydesk_subject" "$anydesk_systemctl" | sudo tee "$anydesk_stage" >/dev/null
+        sudo chmod 0440 "$anydesk_stage"
+        sudo visudo -c -f "$anydesk_stage"
+        sudo mv -fT -- "$anydesk_stage" "$anydesk_rule"
+        anydesk_stage=
+        printf 'Installed AnyDesk restart permission for %s in %s.\n' "$anydesk_cron_user" "$anydesk_rule"
+    )
 
-If needed, run id -un as the cron user to check the name and run
-command -v systemctl to check the path. The monitor runs under the cron
-account and uses sudo -n for just the AnyDesk restart.
+The installer prints the account and rule path on success. Verify that the
+listed restart command has the NOPASSWD tag.
 
-AnyDesk restart permissions for Windows Task Scheduler
+    sudo -l | grep -F 'restart anydesk.service'
 
-From normal PowerShell as the scheduled account, check membership in the
-local Administrators group.
-    whoami /groups | Select-String -SimpleMatch 'S-1-5-32-544'
+Recovery permissions for Windows Task Scheduler
 
-Group used for deny only means the account is a member and this window uses
-limited privileges. If the account is a member, open Administrator PowerShell
-and approve the Windows prompt.
-    Start-Process powershell.exe -Verb RunAs
+For automatic recovery, schedule the task under an administrator account.
+Open Task Scheduler as an administrator. In computer_health Properties,
+select Run only when user is logged on and Run with highest privileges.
+In Conditions, allow the task to start when the network is unavailable.
+Verify the settings in PowerShell.
 
-In the Administrator window, open Task Scheduler.
-    taskschd.msc
-
-In Task Scheduler Library, open computer_health Properties and select General.
-Keep Run only when user is logged on selected for the interactive task. Check
-Run with highest privileges and click OK. Verify the new run level.
     (Get-ScheduledTask -TaskName 'computer_health').Principal | Format-List UserId, RunLevel, LogonType
 
-Expect RunLevel Highest and LogonType Interactive for this setup. A standard
-account needs service-specific start and stop permissions. A portable client
-can report its ID through the running process or PATH.
+Expect RunLevel Highest and LogonType Interactive.
 
-Manage the task with these commands. Use python on Windows.
+Manage a cron task with these commands.
+
     python3 tasks.py list
     python3 tasks.py edit
     python3 tasks.py remove
+
+On Windows, use python tasks.py list or python tasks.py remove. Edit an
+existing task in Task Scheduler.
 
 The script exits with a nonzero status if COMPUTER_NAME is missing or an
 upload of the health measurement fails. Failed measurements are not buffered
