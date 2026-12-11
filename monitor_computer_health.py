@@ -43,7 +43,7 @@ Options
     --path PATH     Monitor a different filesystem. Defaults to the filesystem
                     containing this script.
     --no-restart-anydesk
-                    Skip service recovery after a failed AnyDesk ID lookup.
+                    Disable automatic AnyDesk service recovery.
     --no-restart-wifi
                     Disable automatic Wi-Fi cycling.
     --wifi-adapter ADAPTER
@@ -72,24 +72,55 @@ and set the interval to 1m. pythonw.exe runs the monitor without a console.
 Internet monitoring and Wi-Fi recovery
 
 The task checks internet access every five minutes. After two failed checks
-it can cycle Wi-Fi. Add --no-restart-wifi to the task command to disable
-automatic Wi-Fi cycling.
+it can cycle Wi-Fi. The operating system uses its saved Wi-Fi settings to
+reconnect, and the monitor verifies internet access on the next tick.
+Add --no-restart-wifi to the task command to disable automatic cycling.
+
+On Raspberry Pi OS and Ubuntu with NetworkManager, list the saved profiles
+and their autoconnect settings and priorities.
+
+    nmcli -f NAME,TYPE,AUTOCONNECT,AUTOCONNECT-PRIORITY connection show
+
+If AUTOCONNECT is no for MIT SECURE, enable it using the profile NAME from
+the list.
+
+    sudo nmcli connection modify id "MIT SECURE" connection.autoconnect yes
+
+When several saved NetworkManager profiles are eligible, the one with the
+higher autoconnect priority is preferred. Equal priorities favor the most
+recently used profile. If both MIT SECURE and MIT GUEST are saved, set their
+priorities so the Pi prefers MIT SECURE.
+
+    sudo nmcli connection modify id "MIT SECURE" connection.autoconnect-priority 100
+    sudo nmcli connection modify id "MIT GUEST" connection.autoconnect-priority 0
+
+Run the listing command again to confirm the saved priorities.
+
+On Windows, enable Connect automatically for the saved network. On macOS,
+enable Auto-Join.
+
+MIT SECURE also needs working credentials that are available when the
+machine is unattended. If the Pi still fails to reconnect, check its
+NetworkManager journal.
+
+    sudo journalctl -u NetworkManager -b -n 80 --no-pager
 
 Wi-Fi permissions for Linux cron
 
-For automatic Wi-Fi recovery with NetworkManager, run this one-time command
-from the cron user's shell. It uses sudo to install a Polkit rule that grants
-that account the Wi-Fi toggle permission.
-
-    ( wifi_cron_user=$(id -un) && wifi_cron_uid=$(id -u) && wifi_rule_file=$(mktemp) && trap 'rm -f "$wifi_rule_file"' EXIT && python3 -c 'import json, sys; print("polkit.addRule(function(action, subject) { if (action.id === \"org.freedesktop.NetworkManager.enable-disable-wifi\" && subject.user === %s) { return polkit.Result.YES; } });" % json.dumps(sys.argv[1]))' "$wifi_cron_user" > "$wifi_rule_file" && sudo install -C -m 0644 "$wifi_rule_file" "/etc/polkit-1/rules.d/49-ida-wifi-$wifi_cron_uid.rules" )
-
-The installer is quiet on success. Verify the permission from the same shell.
+From the cron user's shell, check whether that account can toggle Wi-Fi
+without an interactive login.
 
     sudo systemd-run --quiet --pipe --collect --uid="$(id -un)" \
         /usr/bin/nmcli general permissions |
         grep -F org.freedesktop.NetworkManager.enable-disable-wifi
 
-The permission line should end in yes.
+If the permission line ends in yes, the account is ready. If it ends in
+auth or no, run this one-time command from the cron user's shell to grant
+that account the Wi-Fi toggle permission.
+
+    ( wifi_cron_user=$(id -un) && wifi_cron_uid=$(id -u) && wifi_rule_file=$(mktemp) && trap 'rm -f "$wifi_rule_file"' EXIT && python3 -c 'import json, sys; print("polkit.addRule(function(action, subject) { if (action.id === \"org.freedesktop.NetworkManager.enable-disable-wifi\" && subject.user === %s) { return polkit.Result.YES; } });" % json.dumps(sys.argv[1]))' "$wifi_cron_user" > "$wifi_rule_file" && sudo install -C -m 0644 "$wifi_rule_file" "/etc/polkit-1/rules.d/49-ida-wifi-$wifi_cron_uid.rules" )
+
+The installer is quiet on success. Repeat the permission check to confirm yes.
 
 Wi-Fi permissions for macOS
 
@@ -102,11 +133,27 @@ The monitor writes recovery events and upload worker failures to
 computer_health.log under the scheduled account's
 %LOCALAPPDATA%\ida-scripts on Windows or ~/.local/state/ida-scripts elsewhere.
 
-AnyDesk recovery
+AnyDesk checks and recovery
 
-On Linux with systemd and on Windows, a failed ID lookup can trigger an
-AnyDesk restart. This can disconnect active sessions. Add
---no-restart-anydesk to the task command to disable service recovery.
+The monitor saves the health sample separately from the AnyDesk address.
+On Linux, Windows, and macOS it reads the local ID and checks the client's
+online status. An offline report leaves the previous dashboard address and
+timestamp in place. If status is unavailable, the monitor logs that and
+can still report a valid ID. Online status indicates a connection to
+AnyDesk's network. Verify incoming session access with a connection test.
+
+A failed ID lookup or offline status can trigger a service restart on Linux
+with systemd and on Windows with an installed AnyDesk service. macOS and
+portable Windows clients report problems in the log. A restart can
+disconnect active sessions. Add --no-restart-anydesk to disable service
+recovery.
+
+For a stale address, run the monitor with --dry-run as the scheduled user
+to verify ID discovery. Check computer_health.log for lookup, status,
+restart, and database update failures from the scheduled runs. For a
+direct status check, run the AnyDesk executable with --get-status. On macOS,
+the monitor also looks in the standard /Applications/AnyDesk.app bundle.
+On systemd Linux, systemctl is-active anydesk.service checks the service.
 
 AnyDesk restart permissions for Linux cron
 
@@ -195,6 +242,7 @@ SCRIPT_PATH = Path(__file__).resolve()
 SCRIPT_DIR = SCRIPT_PATH.parent
 NO_CONSOLE = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 ANYDESK_SERVICE = "anydesk.service"
+MACOS_ANYDESK_EXECUTABLE = Path("/Applications/AnyDesk.app/Contents/MacOS/AnyDesk")
 ANYDESK_RESTART_COOLDOWN_SECONDS = 10 * 60
 ANYDESK_RESTART_TIMEOUT = 12
 ANYDESK_RESTART_RESERVE = ANYDESK_RESTART_TIMEOUT + 7  # Service checks and exit time.
@@ -265,16 +313,17 @@ def local_state_directory():
     return state_home / "ida-scripts"
 
 
-def log_event(computer_name, message):
+def log_event(computer_name, message, *, persist=True):
     timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
     line = f"{timestamp} | {computer_name} | {message}"
-    try:
-        log_path = local_state_directory() / "computer_health.log"
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        with log_path.open("a", encoding="utf-8", errors="backslashreplace") as log:
-            log.write(line + "\n")
-    except (OSError, RuntimeError) as exc:
-        line += f"\n{computer_name}: recovery log write failed ({exc})."
+    if persist:
+        try:
+            log_path = local_state_directory() / "computer_health.log"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with log_path.open("a", encoding="utf-8", errors="backslashreplace") as log:
+                log.write(line + "\n")
+        except (OSError, RuntimeError) as exc:
+            line += f"\n{computer_name}: recovery log write failed ({exc})."
     if sys.stderr is not None:
         try:
             print(line, file=sys.stderr)
@@ -390,9 +439,13 @@ class WifiState:
 
 def read_wifi_state(path):
     try:
-        return WifiState(**json.loads(path.read_text(encoding="utf-8")))
+        stored_state = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return WifiState()
+    # The earlier profile-specific recovery also wrote this field.
+    if isinstance(stored_state, dict):
+        stored_state.pop("profile_activation_attempted", None)
+    return WifiState(**stored_state)
 
 
 def save_wifi_state(path, state):
@@ -520,24 +573,41 @@ def find_windows_anydesk():
     return shutil.which("AnyDesk.exe"), None
 
 
-def lookup_anydesk_address(executable, computer_name, *, report_invalid=False):
+def anydesk_output(executable, option, *, timeout=5, check=True):
+    result = subprocess.run(
+        [executable, option], stdin=subprocess.DEVNULL, capture_output=True, check=check,
+        encoding="ascii", errors="replace", timeout=timeout, creationflags=NO_CONSOLE,
+    )
+    return result.stdout.strip()
+
+
+def lookup_anydesk_address(executable, computer_name, *, for_upload=False):
     try:
-        result = subprocess.run(
-            [executable, "--get-id"], stdin=subprocess.DEVNULL,
-            capture_output=True, check=True,
-            encoding="ascii", errors="replace", timeout=5,
-            creationflags=NO_CONSOLE,
-        )
-    except subprocess.SubprocessError as exc:
-        print(f"{computer_name}: AnyDesk lookup failed: {exc}", file=sys.stderr)
+        address = anydesk_output(executable, "--get-id").replace(" ", "")
+    except (OSError, subprocess.SubprocessError) as exc:
+        detail = str(exc)
+        if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
+            detail = exc.stderr.strip() or detail
+        log_event(computer_name, f"AnyDesk ID lookup failed ({detail}).", persist=for_upload)
         return None
 
-    address = result.stdout.strip().replace(" ", "")
-    if re.fullmatch(r"[0-9]{9,10}", address):
-        return address
-    if report_invalid:
-        print(f"{computer_name}: AnyDesk lookup returned no valid ID", file=sys.stderr)
-    return None
+    if not re.fullmatch(r"[0-9]{9,10}", address):
+        if for_upload:
+            log_event(computer_name, "AnyDesk lookup returned no valid ID.")
+        return None
+
+    if for_upload:
+        try:
+            status = anydesk_output(executable, "--get-status", timeout=3, check=False).casefold()
+        except (OSError, subprocess.SubprocessError) as exc:
+            log_event(computer_name, f"AnyDesk status check failed ({exc}).")
+        else:
+            if status == "offline":
+                log_event(computer_name, "AnyDesk reports offline.")
+                return None
+            if status != "online":
+                log_event(computer_name, "AnyDesk online status unavailable.")
+    return address
 
 
 def linux_anydesk_restart_command():
@@ -647,7 +717,7 @@ def restart_anydesk_service(computer_name, windows_service):
                 service_name = ANYDESK_SERVICE
                 command = linux_anydesk_restart_command()
                 environment = None
-            log_event(computer_name, f"Restarting {service_name} after a failed AnyDesk ID lookup.")
+            log_event(computer_name, f"Restarting {service_name} after a failed AnyDesk check.")
             subprocess.run(
                 command, stdin=subprocess.DEVNULL, capture_output=True, check=True,
                 text=True, errors="replace", env=environment,
@@ -662,29 +732,37 @@ def restart_anydesk_service(computer_name, windows_service):
     return True
 
 
-def read_anydesk_address(computer_name, *, restart_on_failure=False, restart_before=None):
+def read_anydesk_address(computer_name, *, restart_on_failure=False, restart_before=None, for_upload=False):
     try:
         windows_service = None
         if sys.platform == "win32":
             executable, windows_service = find_windows_anydesk()
         else:
             executable = shutil.which("anydesk")
+            if not executable and sys.platform == "darwin" and MACOS_ANYDESK_EXECUTABLE.is_file():
+                executable = str(MACOS_ANYDESK_EXECUTABLE)
         if not executable:
+            if for_upload:
+                log_event(computer_name, "AnyDesk executable not found for this account.")
             return None
 
         recovery_enabled = restart_on_failure and (
             sys.platform.startswith("linux") or windows_service is not None
         )
-        address = lookup_anydesk_address(executable, computer_name, report_invalid=recovery_enabled)
-        time_for_restart = restart_before is None or time.monotonic() < restart_before
-        if (address is None and recovery_enabled and time_for_restart
-                and restart_anydesk_service(computer_name, windows_service)):
-            address = lookup_anydesk_address(executable, computer_name, report_invalid=True)
+        address = lookup_anydesk_address(executable, computer_name, for_upload=for_upload)
+        if address is not None or not recovery_enabled:
+            return address
+        if restart_before is not None and time.monotonic() >= restart_before:
+            log_event(computer_name, "AnyDesk restart deferred because too little time remains in this run.",
+                      persist=for_upload)
+            return None
+        if restart_anydesk_service(computer_name, windows_service):
+            address = lookup_anydesk_address(executable, computer_name, for_upload=for_upload)
             if address is not None:
-                log_event(computer_name, "AnyDesk ID lookup recovered after restart.")
+                log_event(computer_name, "AnyDesk check passed after restart.")
         return address
     except (OSError, psutil.Error) as exc:
-        print(f"{computer_name}: AnyDesk lookup failed: {exc}", file=sys.stderr)
+        log_event(computer_name, f"AnyDesk lookup failed ({exc}).", persist=for_upload)
         return None
 
 
@@ -722,6 +800,7 @@ def insert_metrics(metrics, *, restart_anydesk_on_failure=True, health_only=Fals
         computer_name = metrics["computer_name"]
         address = read_anydesk_address(
             computer_name, restart_on_failure=restart_anydesk_on_failure, restart_before=restart_before,
+            for_upload=True,
         )
         if address is None:
             return
@@ -731,7 +810,7 @@ def insert_metrics(metrics, *, restart_anydesk_on_failure=True, health_only=Fals
                 with connection.cursor() as cursor:
                     cursor.execute(UPSERT_ANYDESK_SQL, (computer_name, address))
         except psycopg2.Error as exc:
-            print(f"{computer_name}: AnyDesk update failed: {exc}", file=sys.stderr)
+            log_event(computer_name, f"AnyDesk database update failed ({exc}).")
 
 
 def upload_metrics_worker(mode, restart_before):
@@ -794,7 +873,8 @@ def upload_with_wifi_checks(metrics, adapter, restart_anydesk_on_failure, minute
             if lock_restart_attempt(lock):
                 state_path = directory / "wifi-state.json"
                 state = read_wifi_state(state_path)
-                reconnecting = state.verify_pending or state.pending_adapter is not None
+                # A failed enable can be retried indefinitely, even while the Pi is online by Ethernet.
+                reconnecting = state.verify_pending and state.pending_adapter is None
                 action = due_wifi_recovery(state_path, state, minute, adapter, computer_name)
                 if action == "cycle" and adapter == "":
                     adapter = find_wifi_adapter()
@@ -806,10 +886,9 @@ def upload_with_wifi_checks(metrics, adapter, restart_anydesk_on_failure, minute
             log_event(computer_name, f"Internet monitoring failed ({exc}).")
 
         try:
-            # An enable retry can persist across many ticks. Keep the ID lookup eligible.
             return upload_metrics(
                 metrics, health_only=action == "cycle",
-                restart_anydesk_on_failure=restart_anydesk_on_failure and not reconnecting and action is None,
+                restart_anydesk_on_failure=restart_anydesk_on_failure and not reconnecting and action != "cycle",
             )
         finally:
             if action is not None:
@@ -845,7 +924,7 @@ def main(argv=None):
     )
     parser.add_argument(
         "--no-restart-anydesk", dest="restart_anydesk_on_failure", action="store_false",
-        help="Skip service recovery after a failed AnyDesk ID lookup",
+        help="Disable automatic AnyDesk service recovery",
     )
     wifi_options = parser.add_mutually_exclusive_group()
     wifi_options.add_argument(

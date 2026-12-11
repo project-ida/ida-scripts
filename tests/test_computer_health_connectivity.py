@@ -7,7 +7,8 @@ import unittest
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import call, patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, call, patch
 
 import monitor_computer_health as monitor
 
@@ -180,7 +181,7 @@ class ComputerHealthConnectivityTests(unittest.TestCase):
             self.assertEqual(state.pending_adapter, self.adapter)
             self.assertEqual(self.tick(2), 0)
             self.assertEqual(monitor.read_wifi_state(state_path).pending_adapter, self.adapter)
-            upload.assert_called_with(self.metrics, health_only=False, restart_anydesk_on_failure=False)
+            upload.assert_called_with(self.metrics, health_only=False, restart_anydesk_on_failure=True)
             self.assertEqual(self.tick(3), 0)
             self.assertIsNone(monitor.read_wifi_state(state_path).pending_adapter)
             for minute in (4, 5, 6):
@@ -194,6 +195,18 @@ class ComputerHealthConnectivityTests(unittest.TestCase):
         for message in ("Wi-Fi disable failed", "Wi-Fi enable failed", "Retrying Wi-Fi enable",
                         "connectivity verified", "Wi-Fi recovery is on cooldown"):
             self.assertIn(message, log)
+
+    def test_wifi_state_preserves_pending_recovery_from_profile_version(self):
+        state_path = self.directory / "wifi-state.json"
+        state_path.write_text(
+            '{"followup_minute": 20, "last_attempt": 1000, "pending_adapter": "", '
+            '"verify_pending": true, "profile_activation_attempted": false}',
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            monitor.read_wifi_state(state_path),
+            monitor.WifiState(followup_minute=20, last_attempt=1000, pending_adapter="", verify_pending=True),
+        )
 
     def test_overlap_can_upload_but_cannot_probe_or_restart(self):
         def wifi(command, operation, computer_name):
@@ -235,6 +248,85 @@ class ComputerHealthConnectivityTests(unittest.TestCase):
             self.assertTrue(monitor.upload_metrics(
                 self.metrics, health_only=False, restart_anydesk_on_failure=True,
             ))
+
+    def test_offline_anydesk_is_restarted_even_with_a_valid_id(self):
+        for platform, service in (("linux", None), ("win32", object())):
+            with (
+                self.subTest(platform=platform),
+                patch.object(monitor.sys, "platform", platform),
+                patch.object(monitor.shutil, "which", return_value="/usr/bin/anydesk"),
+                patch.object(monitor, "find_windows_anydesk", return_value=("AnyDesk.exe", service)),
+                patch.object(monitor, "anydesk_output",
+                             side_effect=["123456789", "Offline", "987654321", "Online"]) as cli,
+                patch.object(monitor, "restart_anydesk_service", return_value=True) as restart,
+            ):
+                self.assertEqual(monitor.read_anydesk_address(
+                    "test-pc", restart_on_failure=True, for_upload=True,
+                ), "987654321")
+            self.assertEqual([item.args[1] for item in cli.call_args_list], [
+                "--get-id", "--get-status", "--get-id", "--get-status",
+            ])
+            restart.assert_called_once_with("test-pc", service)
+        self.assertIn("AnyDesk reports offline", (self.directory / "computer_health.log").read_text())
+
+    def test_macos_bundle_is_checked_for_online_status(self):
+        executable = self.directory / "AnyDesk"
+        executable.touch()
+        with (
+            patch.object(monitor.sys, "platform", "darwin"),
+            patch.object(monitor.shutil, "which", return_value=None),
+            patch.object(monitor, "MACOS_ANYDESK_EXECUTABLE", executable),
+            patch.object(monitor, "anydesk_output", side_effect=["123456789", "offline"]) as cli,
+            patch.object(monitor, "restart_anydesk_service") as restart,
+        ):
+            self.assertIsNone(monitor.read_anydesk_address(
+                "test-pc", restart_on_failure=True, for_upload=True,
+            ))
+        self.assertEqual(cli.call_args_list, [
+            call(str(executable), "--get-id"),
+            call(str(executable), "--get-status", timeout=3, check=False),
+        ])
+        restart.assert_not_called()
+        self.assertIn("AnyDesk reports offline", (self.directory / "computer_health.log").read_text())
+
+    def test_anydesk_logs_unavailable_status_and_preserves_valid_id(self):
+        with patch.object(monitor, "anydesk_output", side_effect=["123456789", ""]):
+            self.assertEqual(monitor.lookup_anydesk_address(
+                "anydesk", "test-pc", for_upload=True,
+            ), "123456789")
+        self.assertIn("AnyDesk online status unavailable", (self.directory / "computer_health.log").read_text())
+
+    def test_offline_anydesk_id_is_not_refreshed_if_restart_fails(self):
+        with (
+            patch.object(monitor.sys, "platform", "linux"),
+            patch.object(monitor.shutil, "which", return_value="/usr/bin/anydesk"),
+            patch.object(monitor, "anydesk_output", side_effect=["123456789", "offline"]),
+            patch.object(monitor, "restart_anydesk_service", return_value=False),
+        ):
+            self.assertIsNone(monitor.read_anydesk_address(
+                "test-pc", restart_on_failure=True, for_upload=True,
+            ))
+
+    def test_anydesk_update_error_is_logged_after_health_sample_commits(self):
+        connection = MagicMock()
+        cursor = connection.cursor.return_value.__enter__.return_value
+        cursor.execute.side_effect = [None, RuntimeError("permission denied for table computers")]
+        modules = {
+            "psycopg2": SimpleNamespace(connect=lambda **kwargs: connection, Error=RuntimeError),
+            "psql_credentials": SimpleNamespace(
+                PGHOST="localhost", PGPORT=5432, PGDATABASE="test", PGUSER="test", PGPASSWORD="",
+            ),
+        }
+        with (
+            patch.dict(sys.modules, modules),
+            patch.object(monitor, "read_anydesk_address", return_value="123456789"),
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            monitor.insert_metrics(self.metrics)
+        self.assertIn(monitor.HEALTH_SAVED, output.getvalue())
+        self.assertEqual(connection.__exit__.call_args_list[0], call(None, None, None))
+        self.assertIn("AnyDesk database update failed (permission denied for table computers)",
+                      (self.directory / "computer_health.log").read_text())
 
     def test_platform_commands(self):
         with patch.object(monitor.sys, "platform", "win32"):
