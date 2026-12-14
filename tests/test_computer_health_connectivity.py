@@ -33,6 +33,26 @@ class PrimaryIPv4Tests(unittest.TestCase):
             self.assertIsNone(monitor.read_primary_ipv4())
 
 
+class UsernameTests(unittest.TestCase):
+    def test_windows_username_preserves_spaces(self):
+        with (
+            patch.object(monitor.sys, "platform", "win32"),
+            patch.object(monitor.psutil, "Process") as process,
+        ):
+            process.return_value.username.return_value = r"LAB\Lab User"
+            self.assertEqual(monitor.read_username(), "Lab User")
+
+    def test_linux_username_uses_the_effective_uid(self):
+        getpwuid = MagicMock(return_value=SimpleNamespace(pw_name="Lab User"))
+        with (
+            patch.object(monitor.sys, "platform", "linux"),
+            patch.object(monitor.os, "geteuid", return_value=1001, create=True),
+            patch.dict(sys.modules, {"pwd": SimpleNamespace(getpwuid=getpwuid)}),
+        ):
+            self.assertEqual(monitor.read_username(), "Lab User")
+        getpwuid.assert_called_once_with(1001)
+
+
 class ComputerHealthConnectivityTests(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()
@@ -53,6 +73,7 @@ class ComputerHealthConnectivityTests(unittest.TestCase):
         stack.enter_context(patch.object(monitor, "local_state_directory", return_value=self.directory))
         self.collect = stack.enter_context(patch.object(monitor, "collect_metrics", return_value=self.metrics))
         self.read_ipv4 = stack.enter_context(patch.object(monitor, "read_primary_ipv4", return_value=None))
+        self.read_username = stack.enter_context(patch.object(monitor, "read_username", return_value=None))
         self.find_adapter = stack.enter_context(patch.object(monitor, "find_wifi_adapter", return_value=self.adapter))
         self.sleep = stack.enter_context(patch.object(monitor.time, "sleep"))
         stack.enter_context(redirect_stderr(io.StringIO()))
@@ -251,6 +272,7 @@ class ComputerHealthConnectivityTests(unittest.TestCase):
 
     def test_dry_run_leaves_state_read_only(self):
         self.read_ipv4.return_value = "192.0.2.10"
+        self.read_username.return_value = "Lab User"
         with (
             patch.object(monitor, "read_anydesk_address", return_value="123456789") as anydesk,
             patch.object(monitor, "run_worker") as worker,
@@ -263,6 +285,7 @@ class ComputerHealthConnectivityTests(unittest.TestCase):
         readings = json.loads(display.getvalue())
         self.assertEqual(readings["anydesk_address"], "123456789")
         self.assertEqual(readings["ip_address"], "192.0.2.10")
+        self.assertEqual(readings["username"], "Lab User")
 
     def test_anydesk_timeout_keeps_successful_health_commit(self):
         committed = (monitor.HEALTH_SAVED + "\n").encode("ascii")
@@ -344,8 +367,9 @@ class ComputerHealthConnectivityTests(unittest.TestCase):
         self.addCleanup(database.stop)
         return connection
 
-    def test_ipv4_updates_without_an_anydesk_id(self):
+    def test_ipv4_and_username_update_without_an_anydesk_id(self):
         self.read_ipv4.return_value = "192.0.2.10"
+        self.read_username.return_value = "Lab User"
         for health_only in (False, True):
             with (
                 self.subTest(health_only=health_only),
@@ -358,21 +382,37 @@ class ComputerHealthConnectivityTests(unittest.TestCase):
                 self.assertEqual(cursor.execute.call_args_list, [
                     call(monitor.INSERT_SQL, self.metrics),
                     call(monitor.UPSERT_IP_ADDRESS_SQL, ("test-pc", "192.0.2.10")),
+                    call(monitor.UPSERT_USERNAME_SQL, ("test-pc", "Lab User")),
                 ])
-                self.assertEqual(connection.__exit__.call_args_list, [call(None, None, None)] * 2)
+                self.assertEqual(connection.__exit__.call_args_list, [call(None, None, None)] * 3)
 
-    def test_ipv4_update_error_still_allows_anydesk_update(self):
+    def test_username_updates_without_an_ipv4_address(self):
+        self.read_username.return_value = "Lab User"
+        connection = self.mock_database()
+        with redirect_stdout(io.StringIO()):
+            monitor.insert_metrics(self.metrics, health_only=True)
+        cursor = connection.cursor.return_value.__enter__.return_value
+        self.assertEqual(cursor.execute.call_args_list, [
+            call(monitor.INSERT_SQL, self.metrics),
+            call(monitor.UPSERT_USERNAME_SQL, ("test-pc", "Lab User")),
+        ])
+
+    def test_ipv4_update_error_still_allows_username_and_anydesk_updates(self):
         self.read_ipv4.return_value = "192.0.2.10"
+        self.read_username.return_value = "Lab User"
         connection = self.mock_database()
         cursor = connection.cursor.return_value.__enter__.return_value
-        cursor.execute.side_effect = [None, RuntimeError("permission denied for column ip_address"), None]
+        cursor.execute.side_effect = [None, RuntimeError("permission denied for column ip_address"), None, None]
         with (
             patch.object(monitor, "read_anydesk_address", return_value="123456789"),
             redirect_stdout(io.StringIO()) as output,
         ):
             monitor.insert_metrics(self.metrics)
         self.assertIn(monitor.HEALTH_SAVED, output.getvalue())
-        cursor.execute.assert_called_with(monitor.UPSERT_ANYDESK_SQL, ("test-pc", "123456789"))
+        cursor.execute.assert_has_calls([
+            call(monitor.UPSERT_USERNAME_SQL, ("test-pc", "Lab User")),
+            call(monitor.UPSERT_ANYDESK_SQL, ("test-pc", "123456789")),
+        ])
         self.assertIn("IPv4 database update failed", (self.directory / "computer_health.log").read_text())
 
     def test_anydesk_update_error_is_logged_after_health_sample_commits(self):

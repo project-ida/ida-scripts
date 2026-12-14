@@ -2,7 +2,7 @@
 r"""Collect and upload one computer health measurement, then exit.
 
 Records CPU, RAM, swap, disk space, and boot time in computer_health.
-Reports the local IPv4 address and AnyDesk ID in computers when available.
+Reports the local IPv4 address, username, and AnyDesk ID in computers when available.
 
 Install dependencies for the Python interpreter that will run the task.
 For system Python on Raspberry Pi OS or Debian, use the distro packages.
@@ -15,8 +15,8 @@ On Windows or in an activated virtual environment, use pip.
 
 Place a psql_credentials.py file beside this script, containing PGHOST,
 PGPORT, PGDATABASE, PGUSER and PGPASSWORD. Never commit credentials.
-For address reporting, the database role needs the INSERT, UPDATE and SELECT
-privileges used by the upserts on computers.
+For reporting computer details, the database role needs the INSERT, UPDATE
+and SELECT privileges used by the upserts on computers.
 
 From the ida-scripts directory, set the computer name if needed.
 
@@ -35,12 +35,14 @@ database upload. Use python for these manual commands on Windows.
 
 After scheduling, check that computer_health.time advances and that
 computers.ip_address contains the local IPv4 chosen for the route to 1.1.1.1.
-If no IPv4 route is available, the last stored address is kept. On hosts
-reporting AnyDesk, also check computers.anydesk_updated_at.
+If no IPv4 route is available, the last stored address is kept.
+The computers.username field records the account running the scheduled task.
+For a Windows account named DOMAIN\Lab User, the field stores Lab User.
+On hosts reporting AnyDesk, also check computers.anydesk_updated_at.
 
 Options
 
-    --dry-run       Read-only. Print measurements, the local IPv4, and AnyDesk ID.
+    --dry-run       Read-only. Print measurements, IPv4, username, and AnyDesk ID.
     --quiet, -q     Suppress successful upload messages (errors still printed).
     --path PATH     Monitor a different filesystem. Defaults to the filesystem
                     containing this script.
@@ -292,6 +294,14 @@ ON CONFLICT (computer_name) DO UPDATE SET
 WHERE computers.ip_address IS DISTINCT FROM EXCLUDED.ip_address
 """
 
+UPSERT_USERNAME_SQL = """
+INSERT INTO computers (computer_name, username)
+VALUES (%s, %s)
+ON CONFLICT (computer_name) DO UPDATE SET
+    username = EXCLUDED.username
+WHERE computers.username IS DISTINCT FROM EXCLUDED.username
+"""
+
 
 def collect_metrics(computer_name, disk_path):
     # A blocking one-second sample works even in a fresh cron process.
@@ -323,6 +333,18 @@ def read_primary_ipv4():
             sock.connect(("1.1.1.1", 80))
             return sock.getsockname()[0]
     except OSError:
+        return None
+
+
+def read_username():
+    try:
+        if sys.platform == "win32":
+            return psutil.Process().username().rsplit("\\", 1)[-1]
+
+        import pwd
+
+        return pwd.getpwuid(os.geteuid()).pw_name
+    except (KeyError, OSError, psutil.Error):
         return None
 
 
@@ -817,14 +839,19 @@ def insert_metrics(metrics, *, restart_anydesk_on_failure=True, health_only=Fals
         # Report the commit immediately so a timeout in optional work keeps the sample's status.
         print(HEALTH_SAVED, flush=True)
         computer_name = metrics["computer_name"]
-        ip_address = read_primary_ipv4()
-        if ip_address is not None:
+        for lookup, sql, label in (
+            (read_primary_ipv4, UPSERT_IP_ADDRESS_SQL, "IPv4"),
+            (read_username, UPSERT_USERNAME_SQL, "Username"),
+        ):
+            value = lookup()
+            if value is None:
+                continue
             try:
                 with connection:
                     with connection.cursor() as cursor:
-                        cursor.execute(UPSERT_IP_ADDRESS_SQL, (computer_name, ip_address))
+                        cursor.execute(sql, (computer_name, value))
             except psycopg2.Error as exc:
-                log_event(computer_name, f"IPv4 database update failed ({exc}).")
+                log_event(computer_name, f"{label} database update failed ({exc}).")
 
         if health_only:
             return
@@ -874,7 +901,7 @@ def upload_metrics(metrics, *, health_only, restart_anydesk_on_failure):
         )
     except subprocess.TimeoutExpired as exc:
         uploaded = HEALTH_SAVED.encode("ascii") in (exc.stdout or b"").splitlines()
-        message = "Address reporting timed out after health upload" if uploaded else "Health upload timed out"
+        message = "Computer details reporting timed out" if uploaded else "Health upload timed out"
         log_event(computer_name, f"{message} after {timeout}s.")
         return uploaded
     except OSError as exc:
@@ -884,7 +911,7 @@ def upload_metrics(metrics, *, health_only, restart_anydesk_on_failure):
     uploaded = HEALTH_SAVED in result.stdout.splitlines()
     if result.returncode or not uploaded:
         detail = result.stderr.strip() or f"worker exit status {result.returncode}"
-        message = "Address reporting failed after health upload" if uploaded else "Health upload failed"
+        message = "Computer details reporting failed" if uploaded else "Health upload failed"
         log_event(computer_name, f"{message} ({detail}).")
     elif result.stderr:
         print(result.stderr.rstrip(), file=sys.stderr)
@@ -946,7 +973,7 @@ def main(argv=None):
     )
     parser.add_argument(
         "--dry-run", action="store_true",
-        help="Print measurements, the local IPv4, and AnyDesk ID without connecting to PostgreSQL",
+        help="Print measurements, IPv4, username, and AnyDesk ID without connecting to PostgreSQL",
     )
     parser.add_argument(
         "--quiet", "-q", action="store_true",
@@ -996,6 +1023,7 @@ def main(argv=None):
         metrics = collect_metrics(computer_name, disk_path)
         if args.dry_run:
             metrics["ip_address"] = read_primary_ipv4()
+            metrics["username"] = read_username()
             metrics["anydesk_address"] = read_anydesk_address(computer_name)
             print(json.dumps(metrics, default=lambda dt: dt.isoformat(), indent=2))
         else:
