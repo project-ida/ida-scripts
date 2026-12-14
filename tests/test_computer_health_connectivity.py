@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import subprocess
 import sys
@@ -11,6 +12,25 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
 import monitor_computer_health as monitor
+
+
+class PrimaryIPv4Tests(unittest.TestCase):
+    def test_udp_socket_selects_the_local_ipv4(self):
+        with patch.object(monitor.socket, "socket") as socket_factory:
+            sock = socket_factory.return_value.__enter__.return_value
+            sock.getsockname.return_value = ("192.0.2.10", 50000)
+
+            self.assertEqual(monitor.read_primary_ipv4(), "192.0.2.10")
+
+        socket_factory.assert_called_once_with(monitor.socket.AF_INET, monitor.socket.SOCK_DGRAM)
+        self.assertEqual(sock.method_calls, [call.connect(("1.1.1.1", 80)), call.getsockname()])
+
+    def test_no_ipv4_route_returns_none(self):
+        with patch.object(monitor.socket, "socket") as socket_factory:
+            sock = socket_factory.return_value.__enter__.return_value
+            sock.connect.side_effect = OSError("Network is unreachable")
+
+            self.assertIsNone(monitor.read_primary_ipv4())
 
 
 class ComputerHealthConnectivityTests(unittest.TestCase):
@@ -32,6 +52,7 @@ class ComputerHealthConnectivityTests(unittest.TestCase):
         stack.enter_context(patch.dict(os.environ, {"COMPUTER_NAME": "test-pc"}))
         stack.enter_context(patch.object(monitor, "local_state_directory", return_value=self.directory))
         self.collect = stack.enter_context(patch.object(monitor, "collect_metrics", return_value=self.metrics))
+        self.read_ipv4 = stack.enter_context(patch.object(monitor, "read_primary_ipv4", return_value=None))
         self.find_adapter = stack.enter_context(patch.object(monitor, "find_wifi_adapter", return_value=self.adapter))
         self.sleep = stack.enter_context(patch.object(monitor.time, "sleep"))
         stack.enter_context(redirect_stderr(io.StringIO()))
@@ -229,6 +250,7 @@ class ComputerHealthConnectivityTests(unittest.TestCase):
         self.assertEqual([item.args[1] for item in commands.call_args_list], ["disable", "enable"])
 
     def test_dry_run_leaves_state_read_only(self):
+        self.read_ipv4.return_value = "192.0.2.10"
         with (
             patch.object(monitor, "read_anydesk_address", return_value="123456789") as anydesk,
             patch.object(monitor, "run_worker") as worker,
@@ -238,7 +260,9 @@ class ComputerHealthConnectivityTests(unittest.TestCase):
         self.assertEqual(list(self.directory.iterdir()), [])
         anydesk.assert_called_once_with("test-pc")
         worker.assert_not_called()
-        self.assertIn("123456789", display.getvalue())
+        readings = json.loads(display.getvalue())
+        self.assertEqual(readings["anydesk_address"], "123456789")
+        self.assertEqual(readings["ip_address"], "192.0.2.10")
 
     def test_anydesk_timeout_keeps_successful_health_commit(self):
         committed = (monitor.HEALTH_SAVED + "\n").encode("ascii")
@@ -307,18 +331,55 @@ class ComputerHealthConnectivityTests(unittest.TestCase):
                 "test-pc", restart_on_failure=True, for_upload=True,
             ))
 
-    def test_anydesk_update_error_is_logged_after_health_sample_commits(self):
+    def mock_database(self):
         connection = MagicMock()
-        cursor = connection.cursor.return_value.__enter__.return_value
-        cursor.execute.side_effect = [None, RuntimeError("permission denied for table computers")]
         modules = {
             "psycopg2": SimpleNamespace(connect=lambda **kwargs: connection, Error=RuntimeError),
             "psql_credentials": SimpleNamespace(
                 PGHOST="localhost", PGPORT=5432, PGDATABASE="test", PGUSER="test", PGPASSWORD="",
             ),
         }
+        database = patch.dict(sys.modules, modules)
+        database.start()
+        self.addCleanup(database.stop)
+        return connection
+
+    def test_ipv4_updates_without_an_anydesk_id(self):
+        self.read_ipv4.return_value = "192.0.2.10"
+        for health_only in (False, True):
+            with (
+                self.subTest(health_only=health_only),
+                patch.object(monitor, "read_anydesk_address", return_value=None),
+                redirect_stdout(io.StringIO()),
+            ):
+                connection = self.mock_database()
+                monitor.insert_metrics(self.metrics, health_only=health_only)
+                cursor = connection.cursor.return_value.__enter__.return_value
+                self.assertEqual(cursor.execute.call_args_list, [
+                    call(monitor.INSERT_SQL, self.metrics),
+                    call(monitor.UPSERT_IP_ADDRESS_SQL, ("test-pc", "192.0.2.10")),
+                ])
+                self.assertEqual(connection.__exit__.call_args_list, [call(None, None, None)] * 2)
+
+    def test_ipv4_update_error_still_allows_anydesk_update(self):
+        self.read_ipv4.return_value = "192.0.2.10"
+        connection = self.mock_database()
+        cursor = connection.cursor.return_value.__enter__.return_value
+        cursor.execute.side_effect = [None, RuntimeError("permission denied for column ip_address"), None]
         with (
-            patch.dict(sys.modules, modules),
+            patch.object(monitor, "read_anydesk_address", return_value="123456789"),
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            monitor.insert_metrics(self.metrics)
+        self.assertIn(monitor.HEALTH_SAVED, output.getvalue())
+        cursor.execute.assert_called_with(monitor.UPSERT_ANYDESK_SQL, ("test-pc", "123456789"))
+        self.assertIn("IPv4 database update failed", (self.directory / "computer_health.log").read_text())
+
+    def test_anydesk_update_error_is_logged_after_health_sample_commits(self):
+        connection = self.mock_database()
+        cursor = connection.cursor.return_value.__enter__.return_value
+        cursor.execute.side_effect = [None, RuntimeError("permission denied for table computers")]
+        with (
             patch.object(monitor, "read_anydesk_address", return_value="123456789"),
             redirect_stdout(io.StringIO()) as output,
         ):
