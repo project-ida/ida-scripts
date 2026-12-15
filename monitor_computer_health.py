@@ -159,6 +159,104 @@ direct status check, run the AnyDesk executable with --get-status. On macOS,
 the monitor also looks in the standard /Applications/AnyDesk.app bundle.
 On systemd Linux, systemctl is-active anydesk.service checks the service.
 
+AnyDesk troubleshooting over SSH on Linux
+
+Sign in as the account that runs computer_health. Capture the service state,
+AnyDesk processes, and logs before restarting the service or rebooting.
+
+    date -u
+    dpkg-query -W anydesk
+    systemctl show anydesk.service -p ActiveState -p SubState -p Result \
+        -p ExecMainStatus -p Restart -p NRestarts
+    df -h /dev/shm
+    ps -C anydesk -o user,pid,ppid,etime,args --sort=pid | head -n 20
+    grep -Ei 'AnyDesk|Cycling Wi-Fi' "$HOME/.local/state/ida-scripts/computer_health.log" | tail -n 40
+    sudo journalctl -u anydesk.service --since '7 days ago' --utc --no-pager
+    sudo journalctl --list-boots --utc --no-pager
+
+The service journal query covers all retained boots. To query the client's
+current status, run the following as the scheduled account.
+
+    anydesk_status=$(timeout 8s anydesk --get-status </dev/null)
+    printf 'AnyDesk status=[%s] exit=%s\n' "$anydesk_status" "$?"
+
+Recover AnyDesk when its queues fill shared memory
+
+If the service exits with 7/BUS or the monitor logs SIGBUS, check whether
+/dev/shm is full. On the affected Pi, thousands of ad_qipcq_* files consumed
+the space, and AnyDesk tray and frontend processes still held queues open
+after the service stopped. Compare the filesystem usage above with the
+largest files and their owners.
+
+    sudo du -ahx /dev/shm | sort -hr | head -n 20
+    sudo lsof -nP -w /dev/shm | awk 'index($0, "/ad_qipcq_") { if (++count <= 20) print }'
+
+If df shows more usage than du accounts for, look for deleted files that
+processes still have open.
+
+    sudo lsof -nP +aL1 /dev/shm | head -n 30
+
+Use the recovery block only when /dev/shm is full and the AnyDesk queue
+files account for the buildup. It closes AnyDesk sessions for the current
+user, so stay connected over SSH. Run it as the account that owns the
+AnyDesk tray and runs computer_health, with administrator sudo access.
+If lsof is missing on Pi or Ubuntu, install it with sudo apt install lsof.
+
+Temporarily comment out the computer_health command using crontab -e and
+let any running tick finish so a lookup cannot open new queues mid-cleanup.
+The block also takes the monitor's existing restart lock. It stops before
+removing files if the open-file check fails or any queues are still in use.
+
+    mkdir -p "$HOME/.local/state/ida-scripts"
+    (
+        flock -w 20 9 || exit 1
+        if ! mountpoint -q /dev/shm || ! command -v lsof >/dev/null; then
+            printf '%s\n' 'Expected a /dev/shm mount and the lsof command.' >&2
+            exit 1
+        fi
+        sudo systemctl stop anydesk.service || exit 1
+        pkill -TERM -u "$(id -u)" -x anydesk || true
+        sleep 5
+
+        open_files=$(sudo lsof -nP -w -Q /dev/shm) || exit 1
+        if printf '%s\n' "$open_files" |
+            awk 'index($0, "/ad_qipcq_") { if (++count <= 8) print }
+                 END { exit (count ? 0 : 1) }'
+        then
+            printf '%s\n' 'AnyDesk queues are still in use. Cleanup stopped.' >&2
+            exit 1
+        fi
+
+        sudo find /dev/shm -maxdepth 1 -type f -name 'ad_qipcq_*' -delete || exit 1
+        df -h /dev/shm
+        sudo systemctl start anydesk.service || exit 1
+        sleep 3
+        systemctl is-active anydesk.service
+        timeout 8s anydesk --get-status
+    ) 9>>"$HOME/.local/state/ida-scripts/anydesk-restart"
+
+After recovery, try a real incoming AnyDesk connection and restore the
+computer_health entry. If cleanup stopped because queues were in use,
+inspect the process list before retrying.
+
+Check whether the monitor contributes
+
+Compare shared-memory use and queue counts during similar AnyDesk activity
+on a test machine, once with computer_health paused and once with it
+running with --no-restart-anydesk. That option disables the monitor's
+service restarts while it continues the ID and status probes. Pausing the
+task also pauses health reporting and Wi-Fi recovery. Restore the usual
+command after the comparison.
+
+    date -u
+    df -h /dev/shm
+    find /dev/shm -maxdepth 1 -type f -name 'ad_qipcq_*' -printf . | wc -c
+    ps -C anydesk -o user,pid,ppid,etime,args --sort=pid | head -n 20
+
+The tray and frontend processes were the observed holders of the queues.
+If the buildup tracks the running task, test the ID and status commands
+separately with the task paused to see whether the probes contribute.
+
 AnyDesk restart permissions for Linux cron
 
 From the cron user's shell, paste this whole command to grant passwordless
