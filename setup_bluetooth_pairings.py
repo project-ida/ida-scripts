@@ -81,6 +81,9 @@ Reruns
     pairings for manual review and leaves completed pairings intact if a test
     fails. With --apply, the workstation stores the name-to-address mapping
     in ~/.config/ida-bluetooth/addresses.json. Keep this file private.
+    Each listed Bluetooth address keeps only its current name. Entries for
+    omitted devices are preserved. If a saved name now refers to a different
+    address, the script stops before changing the file.
 """
 import argparse
 import contextlib
@@ -570,9 +573,13 @@ def update_map(peers):
     path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
     values = json.loads(path.read_text()) if path.exists() else {}
     for p in peers:
-        if p.name in values and values[p.name] != p.addr:
+        if p.name in values and values[p.name].upper() != p.addr.upper():
             raise ValueError(f'{p.name} changed Bluetooth address. Check {path} before pairing.')
-        values[p.name] = p.addr
+
+    # Replace all previous names for the adapters in this run, including duplicates.
+    active_addresses = {p.addr.upper() for p in peers}
+    values = {name: addr for name, addr in values.items() if addr.upper() not in active_addresses}
+    values.update({p.name: p.addr for p in peers})
     with tempfile.NamedTemporaryFile(dir=path.parent, mode='w', delete=False) as temp:
         json.dump(values, temp, indent=2, sort_keys=True)
         temp.write('\n')
