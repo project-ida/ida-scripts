@@ -61,6 +61,18 @@ Multiple Pis
 
         python3 setup_bluetooth_pairings.py --hosts ~/.config/ida-bluetooth/pis.txt --mesh --apply --trust
 
+Bluetooth display names
+    After each successful RFCOMM test, --apply sets the Bluetooth alias on
+    both computers, including for existing pairings. Each Pi appears under
+    its host list name, such as pi-a. With --mesh, the Pis also see each
+    other by these names. This replaces any previous aliases for those peers
+    and leaves system hostnames and advertised Bluetooth names unchanged.
+
+    The Pis display the workstation as "workstation" by default. To use a
+    different label, include --workstation-name on each run with --apply.
+
+        python3 setup_bluetooth_pairings.py --hosts ~/.config/ida-bluetooth/pis.txt --mesh --apply --workstation-name bench
+
 Reruns
     All listed Pis must be reachable by SSH before pairing begins. Omit any
     offline Pi, then add it back once reachable and rerun with the full list.
@@ -146,7 +158,19 @@ class Radio:
     def status(self, address):
         device = self.objects().get(self.peer(address), {}).get('org.bluez.Device1', {})
         return dict(seen=bool(device), paired=bool(device.get('Paired')),
-                    bonded=device.get('Bonded'), trusted=bool(device.get('Trusted')))
+                    bonded=device.get('Bonded'), trusted=bool(device.get('Trusted')),
+                    alias=device.get('Alias'))
+
+    def set_alias(self, address, name):
+        device = self.status(address)
+        if not device['paired'] or device['bonded'] is False:
+            raise RuntimeError('Cannot set an alias without a saved pairing')
+        if device['alias'] == name:
+            return
+        self.call(self.peer(address), 'org.freedesktop.DBus.Properties', 'Set',
+                  '(ssv)', 'org.bluez.Device1', 'Alias', self.GLib.Variant('s', name))
+        if self.status(address)['alias'] != name:
+            raise RuntimeError(f'Could not verify Bluetooth alias {name!r}')
 
     def wait(self, check, seconds, message):
         context = self.GLib.MainContext.default()
@@ -333,7 +357,8 @@ class Radio:
                 raise RuntimeError('Will not trust an unpaired device')
             self.set_flag(self.peer(address), 'Device1', 'Trusted', True)
             return self.status(address)['trusted']
-        operations = {'status': self.status, 'compare': self.compare, 'accept': self.accept,
+        operations = {'status': self.status, 'alias': self.set_alias,
+                      'compare': self.compare, 'accept': self.accept,
                       'reset': self.close_pair, 'offer': self.offer, 'exchange': self.exchange}
         return operations[action](*args)
 
@@ -505,8 +530,11 @@ def check_link(a, b, args):
         for peer, other in ((a, b), (b, a)):
             if not peer.call('trust', other.addr):
                 raise RuntimeError('Unable to verify trust on ' + peer.name)
+    for peer, other in ((a, b), (b, a)):
+        label = args.workstation_name if other.name == 'workstation' else other.name
+        peer.call('alias', other.addr, label)
     state = 'already paired' if all(saved) else 'paired'
-    return state + ', RFCOMM round trip OK' + (', trusted' if args.trust else '')
+    return state + ', RFCOMM round trip OK' + (', trusted' if args.trust else '') + ', aliases verified'
 
 
 def read_hosts(args):
@@ -557,13 +585,21 @@ def run():
     parser.add_argument('pis', nargs='*', metavar='NAME=IPv4')
     parser.add_argument('--hosts', type=Path, help='local file of Pi names and IPv4 addresses')
     parser.add_argument('--user', help='Pi SSH username (prompted if omitted)')
+    parser.add_argument('--workstation-name', default='workstation',
+                        help='Bluetooth label for this computer on each Pi (default: workstation)')
     parser.add_argument('--mesh', action='store_true', help='include Pi-to-Pi pairs')
-    parser.add_argument('--apply', action='store_true', help='pair, save the local address list and test RFCOMM')
+    parser.add_argument('--apply', action='store_true',
+                        help='pair, save the local address list, test RFCOMM and set peer aliases')
     parser.add_argument('--trust', action='store_true', help='also grant mutual BlueZ trust after each test')
     args = parser.parse_args()
     if args.trust and not args.apply:
         parser.error('--trust requires --apply')
     hosts = read_hosts(args)
+    args.workstation_name = args.workstation_name.strip()
+    if not args.workstation_name or not args.workstation_name.isprintable():
+        parser.error('--workstation-name must be a nonempty display name')
+    if any(name.casefold() == args.workstation_name.casefold() for name in hosts):
+        parser.error('--workstation-name must differ from all Pi names')
     if args.apply and not hosts:
         parser.error('provide at least one Pi with --apply')
     if os.geteuid() == 0:
