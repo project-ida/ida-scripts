@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Use OpenSSH over Bluetooth Classic between one workstation and a Raspberry Pi.
+"""Use OpenSSH over Bluetooth Classic between a workstation and Raspberry Pis.
 
 Requirements
-    Run from the same Linux account that ran setup_bluetooth_pairings.py.
+    Run setup from the Linux account that ran setup_bluetooth_pairings.py.
     Pair and trust the two adapters in advance. Both machines need BlueZ,
     /usr/bin/python3 with python3-gi, and RFCOMM. The Pi needs its normal SSH
     server listening on 127.0.0.1:22. The workstation needs OpenSSH.
@@ -36,7 +36,8 @@ Enable recovery across reboots
     installs /usr/local/lib/ida-bt-ssh/receiver.py and the systemd unit
     /etc/systemd/system/ida-bt-ssh.service. Reinstalling replaces this
     utility's unit and restarts its receiver. A different workstation
-    replaces the previous allowed adapter. Only one is allowed at a time.
+    replaces the previous allowed adapter. Each Pi receiver allows just
+    one workstation.
 
     The installer uses systemd-sysusers to create a dedicated, unprivileged
     system account (_ida-bt-ssh) with no login shell. The receiver checks
@@ -67,7 +68,36 @@ Connect from the workstation
     The service depends on working Bluetooth, loopback and sshd. It cannot
     recover a powered-off computer or a stalled kernel.
 
-On the Pi, inspect or disable the receiver
+Optional access from selected Pis back to the workstation
+    On the workstation, keep LAN access available for setup. Its SSH server
+    must listen on 127.0.0.1:22 and use /etc/ssh/ssh_host_ed25519_key.pub
+    as its public host key. Supply the Pi login names and the complete list
+    of Pis allowed to connect. For example, run on the workstation
+
+        python3 bt_ssh.py install-workstation operator@pi-a operator@pi-b
+
+    This installs the same receiver locally with sudo and replaces its
+    allowlist. It also sends this script, the two relevant Bluetooth
+    addresses and the workstation's public host key to each Pi account
+    over host-key-checked LAN SSH. No sudo or Git checkout is needed on
+    the Pis. Client files go in ~/.config/ida-bluetooth/ on each Pi.
+    Existing Pi receivers and normal SSH config are untouched.
+    Each listed adapter can reach the workstation's SSH login prompt.
+    Review any SSH rules that give special access to loopback clients.
+
+    On a configured Pi, use the workstation's login and the literal name
+    "workstation". Verify both SSH_CONNECTION addresses are 127.0.0.1.
+
+        ~/.config/ida-bluetooth/bt_ssh.py ssh admin@workstation 'echo "$SSH_CONNECTION"'
+        ~/.config/ida-bluetooth/bt_ssh.py ssh admin@workstation
+
+    No LAN IP or Wi-Fi is needed for these logins. Rerun setup with the
+    full desired list to add or remove Pis. A Pi that missed the client
+    setup needs another run while reachable. If the workstation host key
+    changes, verify the new key independently before removing the old
+    ~/.config/ida-bluetooth/workstation.known_hosts on each Pi.
+
+Inspect or disable the receiver on either machine
     systemctl status ida-bt-ssh.service
     journalctl -u ida-bt-ssh.service -b --no-pager
     sudo systemctl disable --now ida-bt-ssh.service
@@ -107,6 +137,7 @@ MAC = re.compile(r'(?:[0-9A-F]{2}:){5}[0-9A-F]{2}')
 UNIT = 'ida-bt-ssh.service'
 RECEIVER = '/usr/local/lib/ida-bt-ssh/receiver.py'
 SERVICE_USER = '_ida-bt-ssh'
+TARGET = re.compile(r'([A-Za-z0-9_][A-Za-z0-9_.-]*)@([A-Za-z0-9][A-Za-z0-9_.-]*)')
 
 
 def mac(value):
@@ -115,7 +146,7 @@ def mac(value):
     return value.upper()
 
 
-def verify_pair(local, other):
+def verify_pair(local, other, *alternatives):
     from gi.repository import Gio, GLib
     try:
         bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
@@ -132,9 +163,11 @@ def verify_pair(local, other):
             break
     else:
         raise RuntimeError('The expected local Bluetooth adapter is missing. Check addresses.json.')
-    dev = objects.get(path + '/dev_' + other.replace(':', '_'), {}).get('org.bluez.Device1', {})
-    if not dev.get('Paired') or dev.get('Bonded') is False or not dev.get('Trusted'):
-        raise RuntimeError('The other adapter must be paired and trusted. Check both ends in BlueZ.')
+    for peer in (other, *alternatives):
+        dev = objects.get(path + '/dev_' + peer.replace(':', '_'), {}).get('org.bluez.Device1', {})
+        if dev.get('Paired') and dev.get('Bonded') is not False and dev.get('Trusted'):
+            return
+    raise RuntimeError('The other adapter must be paired and trusted. Check both ends in BlueZ.')
 
 
 def radio(local, channel=0):
@@ -213,26 +246,26 @@ def proxy(local, other, channel):
         pump(0, 1, conn)
 
 
-def handle(conn, local, allowed):
+def handle(conn, local, peer):
     with conn:
-        verify_pair(local, allowed)
+        verify_pair(local, peer)
         try:
             sshd = socket.create_connection(ENDPOINT, timeout=5)
         except OSError as exc:
-            raise RuntimeError('Cannot reach sshd on the Pi at 127.0.0.1:22') from exc
+            raise RuntimeError('Cannot reach sshd at 127.0.0.1:22') from exc
         with sshd:
             pump(sshd.fileno(), sshd.fileno(), conn)
 
 
 def serve(local, allowed, once):
-    # Check BlueZ as the actual receiver user before signalling readiness.
-    # handle() checks the bond again for every incoming connection.
-    verify_pair(local, allowed)
+    # One usable bond is enough to start. Check the actual caller in handle()
+    # so revoking one Pi does not prevent other trusted Pis from connecting.
+    verify_pair(local, *allowed)
     slots = threading.BoundedSemaphore(4)
 
-    def session(conn):
+    def session(conn, peer):
         try:
-            handle(conn, local, allowed)
+            handle(conn, local, peer)
         except Exception as exc:
             print('Session ended:', exc, file=sys.stderr, flush=True)
         finally:
@@ -256,19 +289,21 @@ def serve(local, allowed, once):
                 if time.monotonic() >= deadline:
                     raise TimeoutError('Temporary receiver expired')
             conn, remote = listener.accept()
-            if remote[0].upper() != allowed:
+            peer = remote[0].upper()
+            if peer not in allowed:
                 conn.close()
                 continue
             if once:
-                handle(conn, local, allowed)
+                handle(conn, local, peer)
                 return
             if slots.acquire(blocking=False):
-                threading.Thread(target=session, args=(conn,), daemon=True).start()
+                threading.Thread(target=session, args=(conn, peer), daemon=True).start()
             else:
                 conn.close()
 
 
-def unit(local, allowed):
+def unit(local, allowed, *others):
+    peers = ' '.join(mac(peer) for peer in (allowed, *others))
     return f"""[Unit]
 Description=SSH over paired Bluetooth RFCOMM
 Wants=bluetooth.service
@@ -280,7 +315,7 @@ Type=notify
 TimeoutStartSec=20
 User={SERVICE_USER}
 Group={SERVICE_USER}
-ExecStart={PYTHON} -I -u {RECEIVER} _serve {mac(local)} {mac(allowed)}
+ExecStart={PYTHON} -I -u {RECEIVER} _serve {mac(local)} {peers}
 Restart=on-failure
 RestartSec=10
 NoNewPrivileges=yes
@@ -300,7 +335,7 @@ WantedBy=multi-user.target
 
 
 def workstation_config():
-    # Only the workstation needs a home directory.
+    # Only interactive users need a home directory.
     return Path.home() / '.config' / 'ida-bluetooth'
 
 
@@ -334,6 +369,9 @@ def client(user, local, peer, alias, channel, command, sftp=False):
     bridge = shlex.join([PYTHON, '-I', script, '_proxy', local, peer, str(channel)])
     options = BASIC + ['-oHostKeyAlias=' + alias, '-oCheckHostIP=no',
                        '-oProxyCommand=' + bridge.replace('%', '%%')]
+    if alias == 'workstation':
+        options += ['-oUserKnownHostsFile=~/.config/ida-bluetooth/workstation.known_hosts',
+                    '-oGlobalKnownHostsFile=none', '-oHostKeyAlgorithms=ssh-ed25519']
     dest = user + '@bt-' + peer.replace(':', '').lower()
     argv = [SFTP if sftp else SSH, *options, dest, *command]
     return subprocess.run(argv).returncode
@@ -382,6 +420,26 @@ def test(user, local, peer, ip, interactive=False):
                     proc.kill()
 
 
+def activation_script():
+    # A local account lets D-Bus resolve the receiver UID even on systems
+    # without nss-systemd. Refuse to reuse an unrelated account.
+    return f"""sudo -v
+echo 'u {SERVICE_USER} - "Bluetooth SSH receiver" /nonexistent /usr/sbin/nologin' | sudo systemd-sysusers -
+if ! getent passwd {SERVICE_USER} | grep -Eq '^{SERVICE_USER}:[^:]*:[1-9][0-9]*:[1-9][0-9]*:Bluetooth SSH receiver:/nonexistent:/usr/sbin/nologin$' ||
+   [ "$(id -Gn {SERVICE_USER})" != "{SERVICE_USER}" ]; then
+    echo 'Expected a dedicated non-login account and group named {SERVICE_USER}.' >&2
+    exit 1
+fi
+sudo install -D -o root -g root -m 0644 receiver.py {RECEIVER}
+sudo install -o root -g root -m 0644 unit /etc/systemd/system/{UNIT}
+sudo systemctl daemon-reload
+sudo systemctl enable {UNIT}
+if ! sudo systemctl restart {UNIT} || ! systemctl is-active {UNIT}; then
+    sudo journalctl -u {UNIT} -b -n 20 --no-pager >&2
+    exit 1
+fi"""
+
+
 def install(user, local, peer, ip):
     print('Staging receiver and checking the Pi via LAN SSH...', flush=True)
     dest = user + '@' + ip
@@ -401,57 +459,136 @@ trap - EXIT""" % (mac(peer), mac(local))
         raise RuntimeError('Staging failed. No service installed.')
     directory = match[1].decode('ascii')
     print('Installing the receiver via LAN SSH. The Pi may prompt for sudo.', flush=True)
-    # A local account lets D-Bus resolve the receiver UID even on systems
-    # without nss-systemd. Refuse to reuse an unrelated account.
     activate = f"""set -eu
 cd {directory}
 trap 'rm -f receiver.py unit; rmdir {directory}' EXIT
-sudo -v
-echo 'u {SERVICE_USER} - "Bluetooth SSH receiver" /nonexistent /usr/sbin/nologin' | sudo systemd-sysusers -
-if ! getent passwd {SERVICE_USER} | grep -Eq '^{SERVICE_USER}:[^:]*:[1-9][0-9]*:[1-9][0-9]*:Bluetooth SSH receiver:/nonexistent:/usr/sbin/nologin$' ||
-   [ "$(id -Gn {SERVICE_USER})" != "{SERVICE_USER}" ]; then
-    echo 'Expected a dedicated non-login account and group named {SERVICE_USER}.' >&2
-    exit 1
-fi
-sudo install -D -o root -g root -m 0644 receiver.py {RECEIVER}
-sudo install -o root -g root -m 0644 unit /etc/systemd/system/{UNIT}
-sudo systemctl daemon-reload
-sudo systemctl enable {UNIT}
-if ! sudo systemctl restart {UNIT} || ! systemctl is-active {UNIT}; then
-    sudo journalctl -u {UNIT} -b -n 20 --no-pager >&2
-    exit 1
-fi"""
+{activation_script()}"""
     if subprocess.run([SSH, *BASIC, '-tt', dest, activate]).returncode:
         raise RuntimeError(f'Installation incomplete. Check systemctl status {UNIT} on the Pi.')
     save_alias(peer, ip)
     print('Receiver installed. Verify it with the ssh action while LAN access is available.')
 
 
+def save_workstation_client(local, peer, key):
+    """Run as the Pi user over the already verified LAN SSH connection."""
+    if local == peer or not re.fullmatch(r'[A-Za-z0-9+/]+={0,2}', key):
+        raise ValueError('Invalid workstation settings')
+    verify_pair(local, peer)
+    base = workstation_config()
+    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    pin = base / 'workstation.known_hosts'
+    line = f'workstation ssh-ed25519 {key}\n'
+    if pin.exists() and pin.read_text() != line:
+        raise RuntimeError(f'Workstation SSH host key changed. Verify it before replacing {pin}.')
+    addresses = json.dumps({'local': local, 'workstation': peer}) + '\n'
+    with tempfile.TemporaryDirectory(dir=base) as tmp:
+        for name, data, mode in [
+            (pin.name, line.encode(), 0o600),
+            ('workstation.json', addresses.encode(), 0o600),
+            ('bt_ssh.py', Path(__file__).read_bytes(), 0o700),
+        ]:
+            staged = Path(tmp) / name
+            staged.write_bytes(data)
+            staged.chmod(mode)
+            staged.replace(base / name)
+    print('Workstation client ready.')
+
+
+def install_workstation(targets):
+    entries = json.loads((workstation_config() / 'addresses.json').read_text())
+    local = mac(entries['workstation'])
+    clients = {}
+    for target in targets:
+        match = TARGET.fullmatch(target)
+        if not match or match[2] not in entries or match[2].lower() == 'workstation':
+            raise ValueError(f'Expected USER@PI from the pairing list, got {target!r}')
+        user, name = match.groups()
+        peer = mac(entries[name])
+        if local == peer or peer in clients:
+            raise ValueError(f'Local or duplicate Bluetooth adapter for {name}')
+        try:
+            verify_pair(local, peer)
+        except RuntimeError as exc:
+            raise RuntimeError(f'{name}: {exc}') from exc
+        clients[peer] = (name, user + '@' + host_ip(name))
+
+    key = Path('/etc/ssh/ssh_host_ed25519_key.pub').read_text().split()
+    if len(key) < 2 or key[0] != 'ssh-ed25519' or not re.fullmatch(r'[A-Za-z0-9+/]+={0,2}', key[1]):
+        raise ValueError('Expected an Ed25519 workstation SSH public host key')
+    try:
+        with socket.create_connection(ENDPOINT, timeout=5) as sshd, sshd.makefile('rb') as stream:
+            if not stream.readline(256).startswith(b'SSH-2.0-'):
+                raise RuntimeError('Expected an SSH server on 127.0.0.1:22')
+    except OSError as exc:
+        raise RuntimeError('Cannot reach the workstation SSH server on 127.0.0.1:22') from exc
+
+    source = Path(__file__).read_bytes()
+    print('Installing workstation receiver for: ' + ', '.join(name for name, _ in clients.values()),
+          flush=True)
+    with tempfile.TemporaryDirectory(prefix='ida-bt-ssh.') as tmp:
+        (Path(tmp) / 'receiver.py').write_bytes(source)
+        (Path(tmp) / 'unit').write_text(unit(local, *clients))
+        if subprocess.run(['/bin/sh', '-eu', '-c', activation_script()], cwd=tmp).returncode:
+            raise RuntimeError(f'Check systemctl status {UNIT} on the workstation.')
+
+    failed = []
+    for peer, (name, dest) in clients.items():
+        print(f'Configuring {name} via LAN SSH...', flush=True)
+        stage = f"""set -eu
+umask 077
+file=$(mktemp /tmp/ida-bt-client.XXXXXXXXXX)
+trap 'rm -f "$file"' EXIT
+cat > "$file"
+{PYTHON} -I "$file" _client {peer} {local} {key[1]}"""
+        if subprocess.run([SSH, *BASIC, '-T', dest, stage], input=source).returncode:
+            failed.append(name)
+    if failed:
+        raise RuntimeError('Workstation receiver active. Client setup failed on: ' + ', '.join(failed)
+                           + '. Rerun with the full list when reachable.')
+    print('On each Pi, test with ~/.config/ida-bluetooth/bt_ssh.py ssh USER@workstation')
+
+
 def main():
-    if sys.argv[1:2] in (['_serve'], ['_once'], ['_prepare'], ['_proxy']):
+    if sys.argv[1:2] in (['_serve'], ['_once'], ['_prepare'], ['_proxy'], ['_client']):
         mode, local, other = sys.argv[1], mac(sys.argv[2]), mac(sys.argv[3])
         if mode == '_prepare':
             verify_pair(local, other)
             print(unit(local, other), end='')
         elif mode == '_proxy':
             proxy(local, other, int(sys.argv[4]))
+        elif mode == '_client':
+            save_workstation_client(local, other, sys.argv[4])
         else:
-            serve(local, other, mode == '_once')
+            allowed = tuple(mac(addr) for addr in sys.argv[3:]) if mode == '_serve' else (other,)
+            serve(local, allowed, mode == '_once')
         return 0
 
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('action', choices=('test', 'trial', 'install', 'ssh', 'sftp'))
+    parser.add_argument('action', choices=('test', 'trial', 'install', 'install-workstation', 'ssh', 'sftp'))
     parser.add_argument('target', metavar='USER@PI')
-    parser.add_argument('command', nargs=argparse.REMAINDER, help='optional remote command for ssh')
+    parser.add_argument('command', nargs=argparse.REMAINDER,
+                        help='remote command for ssh or more USER@PI targets for install-workstation')
     args = parser.parse_args()
     if os.geteuid() == 0:
-        parser.error('run as the workstation user who set up pairing, without sudo')
+        parser.error('run as your normal user, without sudo')
+    if args.action == 'install-workstation':
+        install_workstation([args.target, *args.command])
+        return 0
     if args.command and args.action != 'ssh':
         parser.error('only the ssh action takes a command')
-    match = re.fullmatch(r'([A-Za-z0-9_][A-Za-z0-9_.-]*)@([A-Za-z0-9][A-Za-z0-9_.-]*)', args.target)
-    if not match or match[2].lower() == 'workstation':
+    match = TARGET.fullmatch(args.target)
+    if not match:
         parser.error('expected USER@PI, for example operator@pi-a')
     user, name = match.groups()
+    if name.lower() == 'workstation':
+        if args.action not in ('ssh', 'sftp'):
+            parser.error('use install-workstation on the workstation itself')
+        path = workstation_config() / 'workstation.json'
+        if not path.is_file():
+            raise RuntimeError('Run install-workstation on the workstation to configure this Pi first.')
+        pair = json.loads(path.read_text())
+        return client(user, mac(pair['local']), mac(pair['workstation']), 'workstation',
+                      CHANNEL, args.command, args.action == 'sftp')
     entries = json.loads((workstation_config() / 'addresses.json').read_text())
     if name not in entries or 'workstation' not in entries:
         raise RuntimeError('Check the name and run setup_bluetooth_pairings.py --apply first')
