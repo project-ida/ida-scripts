@@ -171,13 +171,28 @@ def pump(left_in, left_out, right):
                     data = os.read(src, 32768)
                 except BlockingIOError:
                     continue
+                except ConnectionResetError:
+                    if src != fd:
+                        raise
+                    # Linux RFCOMM can report a normal peer disconnect as
+                    # ECONNRESET. Drain received bytes and let SSH decide
+                    # whether the session ended before its exit status arrived.
+                    to_right.clear()
+                    data = b''
                 if not data:
                     eof = True
                 buf.extend(data)
         for dest, buf in ((fd, to_right), (left_out, to_left)):
-            if dest in writable:
-                with contextlib.suppress(BlockingIOError):
+            if dest in writable and buf:
+                try:
                     del buf[:os.write(dest, buf)]
+                except BlockingIOError:
+                    continue
+                except (ConnectionResetError, BrokenPipeError):
+                    if dest != fd:
+                        raise
+                    to_right.clear()
+                    eof = True
 
 
 def proxy(local, other, channel):
@@ -323,6 +338,9 @@ def test(user, local, peer, ip, interactive=False):
             result = client(user, local, peer, ip, int(match[1]), [] if interactive else [check])
             if result and not interactive:
                 raise RuntimeError('Bluetooth SSH test failed. No service installed.')
+            if result == 255 or result < 0:
+                print(f'Bluetooth SSH ended with status {result}.', file=sys.stderr)
+                return result
             if proc.wait(timeout=10):
                 raise RuntimeError('The temporary receiver returned an error')
             if interactive:
