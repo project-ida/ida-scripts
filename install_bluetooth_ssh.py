@@ -37,11 +37,14 @@ Everyday use
     Run these commands from any directory on any installed machine
 
         btssh operator@pi-a
+        btssh operator@192.0.2.10
         btssh admin@bench
         btsftp operator@pi-b
+        btsftp operator@192.0.2.11
 
-    Substitute the destination's username and name. The address book
-    and host-key labels are private to the account used for setup.
+    Use the destination's username and either its name or the IPv4 address
+    saved at installation. Each account used for setup has its own private
+    address book and host-key labels. If an IP changes, connect by name.
     Bluetooth connections need no LAN access. Any paired and trusted
     device with an authenticated encrypted link can reach the SSH login
     prompt. Check SSH rules for loopback clients, since sshd sees the
@@ -255,7 +258,7 @@ def main():
             print(f'{other}: {exc}', file=sys.stderr, flush=True)
     if failed:
         raise RuntimeError('Incomplete on ' + ', '.join(failed) + '. Fix and rerun this installer.')
-    print('All machines updated. Connect with btssh USER@NAME or btsftp USER@NAME.')
+    print('All machines updated. Use btssh USER@HOST or btsftp USER@HOST with a name or saved IPv4 address.')
 
 
 if __name__ == '__main__':

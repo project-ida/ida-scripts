@@ -3,12 +3,19 @@
 
 Connect from any terminal on an installed computer
     btssh operator@pi-a
+    btssh operator@192.0.2.10
     btssh operator@pi-b 'hostname; echo "$SSH_CONNECTION"'
     btssh admin@bench
     btsftp operator@pi-a
+    btsftp operator@192.0.2.10
 
-    Use the remote account and the computer's name in the private address
-    book. The installed btssh and btsftp commands run this file in SSH or
+    Use the remote account and either the computer name or the IPv4 address
+    saved during installation. Both commands look up the Bluetooth address
+    locally, even on computers without computers.txt. For IPv4 targets,
+    check the displayed computer name before logging in. If the address
+    has changed or was reassigned, use the computer name instead.
+
+    The installed btssh and btsftp commands run this file in SSH or
     SFTP mode. Older commands such as ida-bt ssh operator@pi-a and
     ida-bt sftp operator@pi-a still work. From the repository you can use
     python3 bt_ssh.py ssh operator@pi-a to run the checked-out client.
@@ -256,6 +263,48 @@ def alias_path(peer):
     return workstation_config() / 'ssh' / (peer.replace(':', '') + '.alias')
 
 
+def named_peer(entries, local, name):
+    if name not in entries:
+        raise RuntimeError('Check the name and rerun install_bluetooth_ssh.py from the setup computer')
+    peer = mac(entries[name])
+    if peer == local:
+        raise RuntimeError('The target is the local adapter')
+    return peer
+
+
+def client_target(entries, local, target):
+    """Resolve a name or saved IPv4 address to a Bluetooth peer and SSH host-key label."""
+    try:
+        ip = str(ipaddress.IPv4Address(target))
+    except ipaddress.AddressValueError:
+        peer = named_peer(entries, local, target)
+        path = alias_path(peer)
+        if not path.exists():
+            raise RuntimeError('Rerun install_bluetooth_ssh.py from the setup computer with LAN access.')
+        return peer, str(ipaddress.IPv4Address(path.read_text().strip()))
+
+    # An old alias file can outlive its address book entry. Only consider
+    # current remote adapters, and never guess between multiple matches.
+    matches = {}
+    for name, address in entries.items():
+        peer = mac(address)
+        if peer == local:
+            continue
+        try:
+            saved = alias_path(peer).read_text().strip()
+        except FileNotFoundError:
+            continue
+        if saved == ip:
+            matches[peer] = name
+    if not matches:
+        raise RuntimeError(f'No saved Bluetooth computer for {ip}. Use the computer name or rerun the installer.')
+    if len(matches) != 1 or (ip in entries and mac(entries[ip]) not in matches):
+        raise RuntimeError(f'Ambiguous Bluetooth target {ip}. Use the computer name.')
+    peer, name = matches.popitem()
+    print(f'Connecting to {name} over Bluetooth (saved IP {ip}).', file=sys.stderr)
+    return peer, ip
+
+
 def save_alias(peer, ip):
     path = alias_path(peer)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -382,7 +431,8 @@ def main():
         parser.set_defaults(action=mode)
     else:
         parser.add_argument('action', choices=('ssh', 'sftp', 'test', 'trial'))
-    parser.add_argument('target', metavar='USER@NAME')
+    parser.add_argument('target', metavar='USER@HOST',
+                        help='computer name, or saved IPv4 address for SSH and SFTP')
     parser.add_argument('command', nargs=argparse.REMAINDER, help='optional remote command for ssh')
     args = parser.parse_args()
     if os.geteuid() == 0:
@@ -391,27 +441,23 @@ def main():
         parser.error('only the ssh action takes a command')
     match = re.fullmatch(r'([A-Za-z0-9_][A-Za-z0-9_.-]*)@([A-Za-z0-9][A-Za-z0-9_.-]*)', args.target)
     if not match or match[2].lower() == 'workstation':
-        parser.error('expected USER@NAME, for example operator@pi-a')
-    user, name = match.groups()
+        parser.error('expected USER@HOST, for example operator@pi-a')
+    user, target = match.groups()
     path = workstation_config() / 'addresses.json'
     if not path.is_file():
         raise RuntimeError('No Bluetooth address book. Run install_bluetooth_ssh.py from the setup computer.')
     entries = json.loads(path.read_text())
-    if name not in entries or 'workstation' not in entries:
-        raise RuntimeError('Check the name and rerun install_bluetooth_ssh.py from the setup computer')
-    local, peer = mac(entries['workstation']), mac(entries[name])
-    if local == peer:
-        raise RuntimeError('The target is the local adapter')
+    if 'workstation' not in entries:
+        raise RuntimeError('Missing local Bluetooth address. Rerun install_bluetooth_ssh.py.')
+    local = mac(entries['workstation'])
     if args.action in ('test', 'trial'):
+        peer = named_peer(entries, local, target)
         verify_pair(local, peer)
         hosts = read_hosts()
-        if name not in hosts:
-            raise ValueError(f'No entry for {name} in computers.txt')
-        return test(user, local, peer, hosts[name], interactive=args.action == 'trial')
-    path = alias_path(peer)
-    if not path.exists():
-        raise RuntimeError('Rerun install_bluetooth_ssh.py from the setup computer with LAN access.')
-    alias = str(ipaddress.IPv4Address(path.read_text().strip()))
+        if target not in hosts:
+            raise ValueError(f'No entry for {target} in computers.txt')
+        return test(user, local, peer, hosts[target], interactive=args.action == 'trial')
+    peer, alias = client_target(entries, local, target)
     return client(user, local, peer, alias, CHANNEL, args.command, args.action == 'sftp')
 
 
