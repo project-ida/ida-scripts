@@ -98,7 +98,6 @@ SSH = '/usr/bin/ssh'
 SFTP = '/usr/bin/sftp'
 BASIC = ['-F', '/dev/null', '-oStrictHostKeyChecking=yes', '-oUpdateHostKeys=no',
          '-oConnectTimeout=25', '-oServerAliveInterval=15', '-oServerAliveCountMax=3']
-BASE = Path.home() / '.config' / 'ida-bluetooth'
 MAC = re.compile(r'(?:[0-9A-F]{2}:){5}[0-9A-F]{2}')
 UNIT = 'ida-bt-ssh.service'
 RECEIVER = '/usr/local/lib/ida-bt-ssh/receiver.py'
@@ -232,6 +231,13 @@ def serve(local, allowed, once):
     with radio(local, 0 if once else CHANNEL) as listener:
         listener.listen(4)
         number = listener.getsockname()[1]
+        # Only the installed receiver needs to signal readiness to systemd.
+        notify = os.environ.get('NOTIFY_SOCKET')
+        if not once and notify:
+            if notify.startswith('@'):
+                notify = '\0' + notify[1:]
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as status:
+                status.sendto(b'READY=1', notify)
         print('BTSSH_READY', number, flush=True)
         deadline = time.monotonic() + 60
         while True:
@@ -260,7 +266,8 @@ After=bluetooth.service
 StartLimitIntervalSec=0
 
 [Service]
-Type=simple
+Type=notify
+TimeoutStartSec=20
 DynamicUser=yes
 ExecStart={PYTHON} -I -u {RECEIVER} _serve {mac(local)} {mac(allowed)}
 Restart=on-failure
@@ -279,8 +286,13 @@ WantedBy=multi-user.target
 """
 
 
+def workstation_config():
+    # The receiver runs as a dynamic service user and may have no home.
+    return Path.home() / '.config' / 'ida-bluetooth'
+
+
 def host_ip(name):
-    path = BASE / 'pis.txt'
+    path = workstation_config() / 'pis.txt'
     matches = []
     for line in path.read_text().splitlines():
         fields = line.partition('#')[0].split()
@@ -292,7 +304,7 @@ def host_ip(name):
 
 
 def alias_path(peer):
-    return BASE / 'ssh' / (peer.replace(':', '') + '.alias')
+    return workstation_config() / 'ssh' / (peer.replace(':', '') + '.alias')
 
 
 def save_alias(peer, ip):
@@ -384,9 +396,10 @@ sudo install -D -o root -g root -m 0644 receiver.py {RECEIVER}
 sudo install -o root -g root -m 0644 unit /etc/systemd/system/{UNIT}
 sudo systemctl daemon-reload
 sudo systemctl enable {UNIT}
-sudo systemctl restart {UNIT}
-sleep 1
-systemctl is-active {UNIT}"""
+if ! sudo systemctl restart {UNIT} || ! systemctl is-active {UNIT}; then
+    sudo journalctl -u {UNIT} -b -n 20 --no-pager >&2
+    exit 1
+fi"""
     if subprocess.run([SSH, *BASIC, '-tt', dest, activate]).returncode:
         raise RuntimeError(f'Installation incomplete. Check systemctl status {UNIT} on the Pi.')
     save_alias(peer, ip)
@@ -418,7 +431,7 @@ def main():
     if not match or match[2].lower() == 'workstation':
         parser.error('expected USER@PI, for example operator@pi-a')
     user, name = match.groups()
-    entries = json.loads((BASE / 'addresses.json').read_text())
+    entries = json.loads((workstation_config() / 'addresses.json').read_text())
     if name not in entries or 'workstation' not in entries:
         raise RuntimeError('Check the name and run setup_bluetooth_pairings.py --apply first')
     local, peer = mac(entries['workstation']), mac(entries[name])
