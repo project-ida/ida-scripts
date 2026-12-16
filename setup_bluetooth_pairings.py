@@ -1,89 +1,80 @@
 #!/usr/bin/env python3
-"""Pair a Linux workstation with Raspberry Pis and test Bluetooth serial links.
+"""Pair Linux computers over Bluetooth Classic and verify each link.
 
-Run this script on the workstation as the user who normally connects to the
-Pis over SSH. The workstation is included automatically. The script runs a
-temporary Python helper on each Pi over SSH and tests each selected Bluetooth
-link by exchanging data over an encrypted RFCOMM connection. It does not
-install a login service or change Wi-Fi settings.
+Quick start
+    On the computer you use for setup, run without sudo from ida-scripts.
 
-Requirements
-    Each computer needs one powered Bluetooth Classic adapter, BlueZ, RFCOMM
-    support and /usr/bin/python3 with PyGObject. On Ubuntu or Raspberry Pi OS,
-    install any missing packages with the following command.
+        python3 setup_bluetooth_pairings.py --mesh
+        python3 install_bluetooth_ssh.py
+
+    The first command pairs, tests, trusts and names the computers. The
+    second installs Bluetooth SSH. Only run these with computers you trust.
+    Setup needs LAN access. Afterwards, btssh and btsftp use Bluetooth.
+
+First-time setup
+    Use one powered Bluetooth Classic adapter per machine, with RFCOMM,
+    BlueZ and PyGObject for /usr/bin/python3. Close Bluetooth pairing dialogs.
+    On Ubuntu or Raspberry Pi OS install missing packages with
 
         sudo apt install bluez python3-gi
 
-    The workstation also needs the OpenSSH client with SSH_ASKPASS_REQUIRE
-    support. Each Pi must accept SSH password authentication on port 22 using
-    the same username and password. Keep both ends of each Bluetooth link
-    within radio range and close any desktop pairing dialogs before starting.
+    Set COMPUTER_NAME on the setup computer with python3 set_env.py and
+    open a new terminal if needed. This name is how the other machines
+    identify it. The system hostname and advertised Bluetooth name stay
+    unchanged.
 
-First run
-    Replace the example addresses and username with your own. From the
-    workstation, log in to each Pi by its IP address and verify its SSH host
-    key fingerprint through a trusted channel. Exit each session afterwards.
-
-        ssh operator@192.0.2.10
-
-    Run the following commands from the script directory without sudo. The
-    first checks the local adapter. The second checks both adapters and the
-    existing pairing records without changing them.
-
-        python3 setup_bluetooth_pairings.py
-        python3 setup_bluetooth_pairings.py --user operator pi-a=192.0.2.10
-
-    To pair the two computers and test the link, add --apply.
-
-        python3 setup_bluetooth_pairings.py --user operator pi-a=192.0.2.10 --apply
-
-    If you omit --user, enter the Pi username when prompted. The script
-    prompts once per run for the SSH password and does not save it. It
-    requires a verified entry in ~/.ssh/known_hosts for every Pi. SSH config
-    aliases and custom ports are not used.
-
-Multiple Pis
-    Keep your host list outside the repository. For example, create
-    ~/.config/ida-bluetooth/pis.txt with one stable name and IPv4 address
-    per line. Omit the workstation. Blank lines and # comments are allowed.
+    Create ~/.config/ida-bluetooth/computers.txt outside the repository.
+    List only the OTHER computers. Use one unique name and one LAN IPv4
+    address per line, separated by whitespace. Blank lines and # comments
+    are fine. For example
 
         pi-a 192.0.2.10
         pi-b 192.0.2.11
 
-    Check all listed Pis, then pair and test the workstation with each Pi.
+    Use letters, numbers, dots, underscores or hyphens, starting with a
+    letter or number. The name "workstation" is reserved. Leave Bluetooth
+    addresses and credentials out of this file. If you already use pis.txt,
+    rename it to computers.txt in the same directory. To use another path,
+    supply --hosts PATH to both setup scripts.
 
-        python3 setup_bluetooth_pairings.py --hosts ~/.config/ida-bluetooth/pis.txt
-        python3 setup_bluetooth_pairings.py --hosts ~/.config/ida-bluetooth/pis.txt --apply
+    Verify SSH host keys by IP in advance, for example with ssh operator@192.0.2.10.
+    For a full mesh, do this from each computer to every other computer.
+    Use the same login accounts you will use for Bluetooth SSH. The setup
+    computer needs OpenSSH with SSH_ASKPASS_REQUIRE. All remote machines
+    must accept the same SSH username and password on port 22. Enter that
+    username and password once when prompted. The password is never saved.
 
-    To include all Pi-to-Pi pairs, add --mesh. To grant mutual BlueZ service
-    trust after each successful test, also add --trust. Use --trust only
-    for devices you control, as it can allow services without further approval.
+Which connections to set up
+    Pair this computer with every listed computer
 
-        python3 setup_bluetooth_pairings.py --hosts ~/.config/ida-bluetooth/pis.txt --mesh --apply --trust
+        python3 setup_bluetooth_pairings.py
 
-Bluetooth display names
-    After each successful RFCOMM test, --apply sets the Bluetooth alias on
-    both computers, including for existing pairings. Each Pi appears under
-    its host list name, such as pi-a. With --mesh, the Pis also see each
-    other by these names. This replaces any previous aliases for those peers
-    and leaves system hostnames and advertised Bluetooth names unchanged.
+    Also pair the listed computers with each other
 
-    The Pis display the workstation as "workstation" by default. To use a
-    different label, include --workstation-name on each run with --apply.
+        python3 setup_bluetooth_pairings.py --mesh
 
-        python3 setup_bluetooth_pairings.py --hosts ~/.config/ida-bluetooth/pis.txt --mesh --apply --workstation-name bench
+    Inspect existing pairing and trust records without changes
 
-Reruns
-    All listed Pis must be reachable by SSH before pairing begins. Omit any
-    offline Pi, then add it back once reachable and rerun with the full list.
-    Existing pairings are reused and retested. New pairings require matching
-    numeric confirmation codes on both computers. The script reports one-sided
-    pairings for manual review and leaves completed pairings intact if a test
-    fails. With --apply, the workstation stores the name-to-address mapping
-    in ~/.config/ida-bluetooth/addresses.json. Keep this file private.
-    Each listed Bluetooth address keeps only its current name. Entries for
-    omitted devices are preserved. If a saved name now refers to a different
-    address, the script stops before changing the file.
+        python3 setup_bluetooth_pairings.py --test
+        python3 setup_bluetooth_pairings.py --mesh --test
+
+    A read-only check still uses LAN SSH. It skips the Bluetooth data test,
+    all pairing, trust and alias changes, and address book writes.
+
+Adding or renaming a computer
+    Update computers.txt and verify the new SSH fingerprints. Rerun both
+    quick start commands with everyone online. Existing bonds are reused.
+    New bonds require matching numeric codes. Each selected link must pass
+    an encrypted RFCOMM round trip before the script grants mutual BlueZ
+    trust and updates the local display names on both ends. Trust can grant
+    access to other Bluetooth services. The private address book lives in
+    ~/.config/ida-bluetooth/addresses.json.
+
+Troubleshooting
+    An unreachable computer stops setup before pairing. Temporarily omit
+    it and add it back later. Omitted entries retain existing bonds and
+    trust. Review one-sided bonds or changed Bluetooth addresses manually.
+    If a link fails, completed pairings remain available.
 """
 import argparse
 import contextlib
@@ -252,7 +243,7 @@ class Radio:
                        'Pattern': self.GLib.Variant('s', address)})
             self.call(*adapter, 'StartDiscovery')
             try:
-                self.wait(lambda: self.status(address)['seen'], 23, 'Pi not found by Bluetooth Classic')
+                self.wait(lambda: self.status(address)['seen'], 23, 'Computer not found by Bluetooth Classic')
             finally:
                 self.call(*adapter, 'StopDiscovery')
                 self.call(*adapter, 'SetDiscoveryFilter', '(a{sv})', {})
@@ -417,7 +408,7 @@ class Peer:
             env = contextlib.nullcontext(None)
         else:
             # Send only the helper source over the verified SSH stream. It runs
-            # with the Pi user's permissions and needs no remote temporary file.
+            # with the remote user's permissions and needs no remote temporary file.
             program = filename.read_bytes().split(b'\n@contextlib.contextmanager\n')[0] + b'\nworker()\n'
             loader = 'import sys; exec(compile(sys.stdin.buffer.read(%d), "bt-helper", "exec"))' % len(program)
             cmd = ['/usr/bin/ssh', '-F', '/dev/null', '-T', '-oStrictHostKeyChecking=yes',
@@ -498,7 +489,7 @@ def check_link(a, b, args):
     saved = [s['paired'] and s['bonded'] is not False for s in states]
     if not all(saved) and any(s['paired'] or s['bonded'] for s in states):
         raise RuntimeError('Inconsistent or temporary bond. Review both devices manually.')
-    if not args.apply:
+    if args.test:
         state = 'paired' if all(saved) else 'unpaired'
         if all(saved) and any(s['bonded'] is None for s in states):
             state += ' (BlueZ did not report Bonded)'
@@ -529,35 +520,55 @@ def check_link(a, b, args):
         together(a, b, 'exchange', channel, secrets.token_hex(32))
     finally:
         reset()
-    if args.trust:
-        for peer, other in ((a, b), (b, a)):
-            if not peer.call('trust', other.addr):
-                raise RuntimeError('Unable to verify trust on ' + peer.name)
     for peer, other in ((a, b), (b, a)):
-        label = args.workstation_name if other.name == 'workstation' else other.name
-        peer.call('alias', other.addr, label)
+        if not peer.call('trust', other.addr):
+            raise RuntimeError('Unable to verify trust on ' + peer.name)
+    for peer, other in ((a, b), (b, a)):
+        peer.call('alias', other.addr, other.name)
     state = 'already paired' if all(saved) else 'paired'
-    return state + ', RFCOMM round trip OK' + (', trusted' if args.trust else '') + ', aliases verified'
+    return state + ', RFCOMM round trip OK, trusted, aliases verified'
 
 
-def read_hosts(args):
-    rows = []
-    if args.hosts:
-        for line in args.hosts.read_text().splitlines():
-            fields = line.partition('#')[0].split()
-            if fields:
-                rows.append(fields)
-    rows += [item.split('=') for item in args.pis]
-    result = {}
-    for row in rows:
-        if len(row) != 2 or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]*', row[0]):
-            raise ValueError('Use NAME=IPv4 on the command line or NAME IPv4 in a hosts file')
-        name, ip = row
+def read_config(hosts_path=None):
+    local_name = os.getenv('COMPUTER_NAME', '').strip()
+    if not local_name:
+        raise ValueError('COMPUTER_NAME is missing. Run python3 set_env.py in ida-scripts, '
+                         'set COMPUTER_NAME and open a new terminal.')
+    pattern = r'[A-Za-z0-9][A-Za-z0-9_.-]*'
+    if not re.fullmatch(pattern, local_name) or local_name.lower() == 'workstation':
+        raise ValueError('Invalid or reserved COMPUTER_NAME. Check python3 set_env.py.')
+    base = Path.home() / '.config' / 'ida-bluetooth'
+    path = hosts_path.expanduser() if hosts_path else base / 'computers.txt'
+    if not path.is_file():
+        if not hosts_path and (base / 'pis.txt').is_file():
+            raise ValueError(f'Rename {base / "pis.txt"} to {path}, or specify --hosts PATH.')
+        raise ValueError(f'Create {path} with one NAME IPv4 line per remote computer.')
+    hosts = {}
+    names = {'workstation', local_name.lower()}
+    for i, line in enumerate(path.read_text().splitlines(), 1):
+        fields = line.partition('#')[0].split()
+        if not fields:
+            continue
+        if len(fields) != 2 or not re.fullmatch(pattern, fields[0]):
+            raise ValueError(f'Expected NAME IPv4 at {path}:{i}')
+        name, ip = fields
         ip = str(ipaddress.IPv4Address(ip))
-        if name.lower() in {'workstation', *(n.lower() for n in result)} or ip in result.values():
-            raise ValueError('Duplicate name or IP, or reserved name workstation')
-        result[name] = ip
-    return result
+        if name.lower() == local_name.lower():
+            raise ValueError(f'Omit the local computer {local_name} from {path}.')
+        if name.lower() in names or ip in hosts.values():
+            raise ValueError(f'Duplicate name or IPv4 address, or reserved name at {path}:{i}')
+        names.add(name.lower())
+        hosts[name] = ip
+    if not hosts:
+        raise ValueError(f'No remote computers listed in {path}')
+    return local_name, hosts
+
+
+def prompt_user():
+    user = input('SSH username for the listed computers: ').strip()
+    if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', user):
+        raise ValueError('Enter a valid SSH username.')
+    return user
 
 
 def check_keys(hosts):
@@ -572,14 +583,16 @@ def update_map(peers):
     path = Path.home() / '.config' / 'ida-bluetooth' / 'addresses.json'
     path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
     values = json.loads(path.read_text()) if path.exists() else {}
-    for p in peers:
-        if p.name in values and values[p.name].upper() != p.addr.upper():
-            raise ValueError(f'{p.name} changed Bluetooth address. Check {path} before pairing.')
+    # Keep the existing internal key for the local adapter on every machine.
+    current = {'workstation': peers[0].addr, **{p.name: p.addr for p in peers[1:]}}
+    for name, addr in current.items():
+        if name in values and values[name].upper() != addr.upper():
+            raise ValueError(f'{name} changed Bluetooth address. Check {path} before pairing.')
 
     # Replace all previous names for the adapters in this run, including duplicates.
     active_addresses = {p.addr.upper() for p in peers}
     values = {name: addr for name, addr in values.items() if addr.upper() not in active_addresses}
-    values.update({p.name: p.addr for p in peers})
+    values.update(current)
     with tempfile.NamedTemporaryFile(dir=path.parent, mode='w', delete=False) as temp:
         json.dump(values, temp, indent=2, sort_keys=True)
         temp.write('\n')
@@ -588,42 +601,23 @@ def update_map(peers):
 
 
 def run():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('pis', nargs='*', metavar='NAME=IPv4')
-    parser.add_argument('--hosts', type=Path, help='local file of Pi names and IPv4 addresses')
-    parser.add_argument('--user', help='Pi SSH username (prompted if omitted)')
-    parser.add_argument('--workstation-name', default='workstation',
-                        help='Bluetooth label for this computer on each Pi (default: workstation)')
-    parser.add_argument('--mesh', action='store_true', help='include Pi-to-Pi pairs')
-    parser.add_argument('--apply', action='store_true',
-                        help='pair, save the local address list, test RFCOMM and set peer aliases')
-    parser.add_argument('--trust', action='store_true', help='also grant mutual BlueZ trust after each test')
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--hosts', type=Path, help='override ~/.config/ida-bluetooth/computers.txt')
+    parser.add_argument('--mesh', action='store_true', help='also pair the listed computers with each other')
+    parser.add_argument('--test', action='store_true', help='inspect existing bonds and trust without changes')
     args = parser.parse_args()
-    if args.trust and not args.apply:
-        parser.error('--trust requires --apply')
-    hosts = read_hosts(args)
-    args.workstation_name = args.workstation_name.strip()
-    if not args.workstation_name or not args.workstation_name.isprintable():
-        parser.error('--workstation-name must be a nonempty display name')
-    if any(name.casefold() == args.workstation_name.casefold() for name in hosts):
-        parser.error('--workstation-name must differ from all Pi names')
-    if args.apply and not hosts:
-        parser.error('provide at least one Pi with --apply')
     if os.geteuid() == 0:
-        parser.error('run as the normal workstation user who verified the SSH keys')
-    print('Pair and test' if args.apply else 'Read-only check')
+        parser.error('run as the user who verified the SSH keys, without sudo')
+    local_name, hosts = read_config(args.hosts)
+    check_keys(hosts)
+    print('Read-only check' if args.test else 'Pair, test, trust and name Bluetooth devices')
     with contextlib.ExitStack() as stack:
-        local = Peer('workstation', stack)
-        if not hosts:
-            print('Local check complete. Specify NAME=IPv4 to include a Pi.')
-            return 0
-        check_keys(hosts)
-        user = args.user if args.user is not None else input('Pi SSH username: ').strip()
-        if not user:
-            parser.error('a Pi SSH username is required')
+        local = Peer(local_name, stack)
+        user = prompt_user()
         with warnings.catch_warnings():
             warnings.simplefilter('error', getpass.GetPassWarning)
-            password = getpass.getpass(f'Pi SSH password for {user}: ')
+            password = getpass.getpass(f'SSH password for {user}: ')
         peers = []
         try:
             for name, ip in hosts.items():
@@ -633,7 +627,7 @@ def run():
         nodes = [local] + peers
         if len({p.addr for p in nodes}) != len(nodes):
             raise RuntimeError('Duplicate Bluetooth adapter address. Check the host list.')
-        if args.apply:
+        if not args.test:
             update_map(nodes)
         links = [(local, p) for p in peers]
         if args.mesh:
@@ -646,7 +640,7 @@ def run():
             except Exception as exc:
                 print('FAILED:', exc)
                 failures += 1
-        print(f'{len(links) - failures}/{len(links)} links ' + ('tested' if args.apply else 'checked'))
+        print(f'{len(links) - failures}/{len(links)} links ' + ('checked' if args.test else 'tested'))
         return int(bool(failures))
 
 
