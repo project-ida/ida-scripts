@@ -38,12 +38,15 @@ Enable recovery across reboots
     utility's unit and restarts its receiver. A different workstation
     replaces the previous allowed adapter. Only one is allowed at a time.
 
-    The service runs under a dynamic unprivileged account. It listens on
-    Bluetooth Classic channel 22 and accepts only the configured, paired,
-    trusted adapter over an authenticated encrypted link. It forwards
-    the byte stream to 127.0.0.1:22 only. Existing SSH authentication and
-    host-key checks still apply. SSH logs and rules see 127.0.0.1 as the
-    client, so check any special permissions for loopback clients first.
+    The installer uses systemd-sysusers to create a dedicated, unprivileged
+    system account (_ida-bt-ssh) with no login shell. The receiver checks
+    the pairing through BlueZ as this account before reporting ready and
+    again for each connection. It listens on Bluetooth Classic channel 22
+    and accepts only the configured, paired, trusted adapter over an
+    authenticated encrypted link. It forwards the byte stream only to
+    127.0.0.1:22. Existing SSH authentication and host-key checks still
+    apply. SSH logs and rules see 127.0.0.1 as the client, so check any
+    special permissions for loopback clients first.
     No Wi-Fi, firewall, pairing or sshd configuration is changed.
 
 Connect from the workstation
@@ -74,6 +77,8 @@ On the Pi, inspect or disable the receiver
     sudo rm /etc/systemd/system/ida-bt-ssh.service
     sudo rm /usr/local/lib/ida-bt-ssh/receiver.py
     sudo systemctl daemon-reload
+
+    These steps leave the non-login service account in place for reuse.
 """
 import argparse
 import contextlib
@@ -101,6 +106,7 @@ BASIC = ['-F', '/dev/null', '-oStrictHostKeyChecking=yes', '-oUpdateHostKeys=no'
 MAC = re.compile(r'(?:[0-9A-F]{2}:){5}[0-9A-F]{2}')
 UNIT = 'ida-bt-ssh.service'
 RECEIVER = '/usr/local/lib/ida-bt-ssh/receiver.py'
+SERVICE_USER = '_ida-bt-ssh'
 
 
 def mac(value):
@@ -110,11 +116,14 @@ def mac(value):
 
 
 def verify_pair(local, other):
-    from gi.repository import Gio
-    bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
-    objects = bus.call_sync('org.bluez', '/', 'org.freedesktop.DBus.ObjectManager',
-                            'GetManagedObjects', None, None, Gio.DBusCallFlags.NONE,
-                            5000, None).unpack()[0]
+    from gi.repository import Gio, GLib
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        objects = bus.call_sync('org.bluez', '/', 'org.freedesktop.DBus.ObjectManager',
+                                'GetManagedObjects', None, None, Gio.DBusCallFlags.NONE,
+                                5000, None).unpack()[0]
+    except GLib.Error as exc:
+        raise RuntimeError(f'Cannot query BlueZ on the system bus as UID {os.geteuid()}: {exc}') from exc
     for path, item in objects.items():
         adapter = item.get('org.bluez.Adapter1', {})
         if adapter.get('Address', '').upper() == local:
@@ -216,8 +225,9 @@ def handle(conn, local, allowed):
 
 
 def serve(local, allowed, once):
-    if once:
-        verify_pair(local, allowed)
+    # Check BlueZ as the actual receiver user before signalling readiness.
+    # handle() checks the bond again for every incoming connection.
+    verify_pair(local, allowed)
     slots = threading.BoundedSemaphore(4)
 
     def session(conn):
@@ -268,7 +278,8 @@ StartLimitIntervalSec=0
 [Service]
 Type=notify
 TimeoutStartSec=20
-DynamicUser=yes
+User={SERVICE_USER}
+Group={SERVICE_USER}
 ExecStart={PYTHON} -I -u {RECEIVER} _serve {mac(local)} {mac(allowed)}
 Restart=on-failure
 RestartSec=10
@@ -276,6 +287,8 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+RemoveIPC=yes
+RestrictSUIDSGID=yes
 CapabilityBoundingSet=
 RestrictAddressFamilies=AF_UNIX AF_INET AF_BLUETOOTH
 IPAddressDeny=any
@@ -287,7 +300,7 @@ WantedBy=multi-user.target
 
 
 def workstation_config():
-    # The receiver runs as a dynamic service user and may have no home.
+    # Only the workstation needs a home directory.
     return Path.home() / '.config' / 'ida-bluetooth'
 
 
@@ -388,10 +401,18 @@ trap - EXIT""" % (mac(peer), mac(local))
         raise RuntimeError('Staging failed. No service installed.')
     directory = match[1].decode('ascii')
     print('Installing the receiver via LAN SSH. The Pi may prompt for sudo.', flush=True)
+    # A local account lets D-Bus resolve the receiver UID even on systems
+    # without nss-systemd. Refuse to reuse an unrelated account.
     activate = f"""set -eu
 cd {directory}
 trap 'rm -f receiver.py unit; rmdir {directory}' EXIT
 sudo -v
+echo 'u {SERVICE_USER} - "Bluetooth SSH receiver" /nonexistent /usr/sbin/nologin' | sudo systemd-sysusers -
+if ! getent passwd {SERVICE_USER} | grep -Eq '^{SERVICE_USER}:[^:]*:[1-9][0-9]*:[1-9][0-9]*:Bluetooth SSH receiver:/nonexistent:/usr/sbin/nologin$' ||
+   [ "$(id -Gn {SERVICE_USER})" != "{SERVICE_USER}" ]; then
+    echo 'Expected a dedicated non-login account and group named {SERVICE_USER}.' >&2
+    exit 1
+fi
 sudo install -D -o root -g root -m 0644 receiver.py {RECEIVER}
 sudo install -o root -g root -m 0644 unit /etc/systemd/system/{UNIT}
 sudo systemctl daemon-reload
