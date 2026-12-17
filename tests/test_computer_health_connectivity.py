@@ -130,7 +130,7 @@ class ComputerHealthConnectivityTests(unittest.TestCase):
             for minute in (0, 0, 1, 2, 3):
                 self.assertEqual(self.tick(minute), 0)
         self.assertEqual(events, [
-            "probe", ("upload", False, True), ("upload", False, True),
+            "probe", ("upload", False, False), ("upload", False, False),
             "probe", ("upload", True, False), "disable", "enable",
             "probe", ("upload", False, False), ("upload", False, True),
         ])
@@ -187,7 +187,7 @@ class ComputerHealthConnectivityTests(unittest.TestCase):
         ):
             self.assertEqual(self.tick(0), 0)
             self.assertEqual(self.tick(1), 0)
-        upload.assert_called_with(self.metrics, health_only=False, restart_anydesk_on_failure=True)
+        upload.assert_called_with(self.metrics, health_only=False, restart_anydesk_on_failure=False)
         wifi.assert_not_called()
 
     def test_each_https_host_gets_its_own_timeout(self):
@@ -223,7 +223,7 @@ class ComputerHealthConnectivityTests(unittest.TestCase):
             self.assertEqual(state.pending_adapter, self.adapter)
             self.assertEqual(self.tick(2), 0)
             self.assertEqual(monitor.read_wifi_state(state_path).pending_adapter, self.adapter)
-            upload.assert_called_with(self.metrics, health_only=False, restart_anydesk_on_failure=True)
+            upload.assert_called_with(self.metrics, health_only=False, restart_anydesk_on_failure=False)
             self.assertEqual(self.tick(3), 0)
             self.assertIsNone(monitor.read_wifi_state(state_path).pending_adapter)
             for minute in (4, 5, 6):
@@ -266,7 +266,7 @@ class ComputerHealthConnectivityTests(unittest.TestCase):
         self.assertEqual(probe.call_count, 2)
         self.assertEqual(upload.call_count, 3)
         self.assertEqual(upload.call_args.kwargs, {
-            "health_only": False, "restart_anydesk_on_failure": False,
+            "health_only": True, "restart_anydesk_on_failure": False,
         })
         self.assertEqual([item.args[1] for item in commands.call_args_list], ["disable", "enable"])
 
@@ -274,16 +274,16 @@ class ComputerHealthConnectivityTests(unittest.TestCase):
         self.read_ipv4.return_value = "192.0.2.10"
         self.read_username.return_value = "Lab User"
         with (
-            patch.object(monitor, "read_anydesk_address", return_value="123456789") as anydesk,
+            patch.object(monitor, "anydesk_output") as anydesk,
             patch.object(monitor, "run_worker") as worker,
             redirect_stdout(io.StringIO()) as display,
         ):
             self.assertEqual(self.tick(0, "--dry-run"), 0)
         self.assertEqual(list(self.directory.iterdir()), [])
-        anydesk.assert_called_once_with("test-pc")
+        anydesk.assert_not_called()
         worker.assert_not_called()
         readings = json.loads(display.getvalue())
-        self.assertEqual(readings["anydesk_address"], "123456789")
+        self.assertIsNone(readings["anydesk_address"])
         self.assertEqual(readings["ip_address"], "192.0.2.10")
         self.assertEqual(readings["username"], "Lab User")
 
@@ -296,25 +296,133 @@ class ComputerHealthConnectivityTests(unittest.TestCase):
                 self.metrics, health_only=False, restart_anydesk_on_failure=True,
             ))
 
-    def test_offline_anydesk_is_restarted_even_with_a_valid_id(self):
-        for platform, service in (("linux", None), ("win32", object())):
-            with (
-                self.subTest(platform=platform),
-                patch.object(monitor.sys, "platform", platform),
-                patch.object(monitor.shutil, "which", return_value="/usr/bin/anydesk"),
-                patch.object(monitor, "find_windows_anydesk", return_value=("AnyDesk.exe", service)),
-                patch.object(monitor, "anydesk_output",
-                             side_effect=["123456789", "Offline", "987654321", "Online"]) as cli,
-                patch.object(monitor, "restart_anydesk_service", return_value=True) as restart,
-            ):
-                self.assertEqual(monitor.read_anydesk_address(
-                    "test-pc", restart_on_failure=True, for_upload=True,
-                ), "987654321")
-            self.assertEqual([item.args[1] for item in cli.call_args_list], [
-                "--get-id", "--get-status", "--get-id", "--get-status",
+    def anydesk_tick(self, minute, restart=True):
+        with patch.object(monitor.time, "time", return_value=1_800_000_000 + minute * 60):
+            return monitor.read_anydesk_address("test-pc", restart_on_failure=restart, for_upload=True)
+
+    def test_linux_service_every_minute_status_every_15_and_id_daily(self):
+        unit = subprocess.CompletedProcess("systemctl", 0, "ActiveState=active\nLoadState=loaded\n")
+        with (
+            patch.object(monitor.sys, "platform", "linux"),
+            patch.object(monitor.shutil, "which", side_effect=lambda name: "/usr/bin/" + name),
+            patch.object(monitor.subprocess, "run", return_value=unit) as systemctl,
+            patch.object(monitor, "anydesk_output", side_effect=[
+                "Online", "123 456 789", "online", "online", "online", "987654321",
+            ]) as cli,
+        ):
+            reports = [self.anydesk_tick(minute) for minute in range(16)]
+            self.assertEqual(reports, ["123456789"] + [None] * 14 + ["123456789"])
+            self.assertEqual(systemctl.call_count, 16)
+            self.assertEqual(systemctl.call_args.args[0], [
+                "/usr/bin/systemctl", "show", "--property=LoadState,ActiveState", "anydesk.service",
             ])
-            restart.assert_called_once_with("test-pc", service)
-        self.assertIn("AnyDesk reports offline", (self.directory / "computer_health.log").read_text())
+            self.assertIsNone(self.anydesk_tick(15))
+            self.assertEqual(self.anydesk_tick(31), "123456789")  # Missed the due minute.
+            self.assertEqual(monitor.read_anydesk_address("test-pc"), "123456789")
+            self.assertIsNone(monitor.read_anydesk_address("another-pc"))
+            self.assertEqual(self.anydesk_tick(1440), "987654321")
+        self.assertEqual([item.args[1] for item in cli.call_args_list], [
+            "--get-status", "--get-id", "--get-status", "--get-status", "--get-status", "--get-id",
+        ])
+
+    def test_windows_service_gets_a_chance_to_recover_before_restart(self):
+        service = MagicMock()
+        service.start_type.return_value = "automatic"
+        service.status.side_effect = ["running", "stopped", "start_pending", "running", "stopped", "stopped"]
+        with (
+            patch.object(monitor.sys, "platform", "win32"),
+            patch.object(monitor, "lock_restart_attempt", return_value=True),
+            patch.object(monitor, "find_windows_anydesk", return_value=("AnyDesk.exe", service)),
+            patch.object(monitor, "anydesk_output", side_effect=[
+                "Online", "123456789", "Online", "987654321",
+            ]) as cli,
+            patch.object(monitor, "restart_anydesk_service", return_value=True) as restart,
+        ):
+            self.assertEqual(self.anydesk_tick(0), "123456789")
+            self.assertIsNone(self.anydesk_tick(1))
+            self.assertIsNone(self.anydesk_tick(2))
+            self.assertEqual(self.anydesk_tick(3), "987654321")
+            self.assertIsNone(self.anydesk_tick(4))
+            restart.assert_not_called()
+            self.assertIsNone(self.anydesk_tick(5))
+        self.assertEqual(restart.call_count, 1)
+        self.assertIs(restart.call_args.args[1], service)
+        self.assertEqual(service.status.call_count, 6)
+        self.assertEqual([item.args[1] for item in cli.call_args_list], ["--get-status", "--get-id"] * 2)
+
+    def test_offline_with_cached_id_requires_confirmation_and_rechecks_after_restart(self):
+        with (
+            patch.object(monitor.sys, "platform", "linux"),
+            patch.object(monitor.shutil, "which", return_value="/usr/bin/anydesk"),
+            patch.object(monitor, "anydesk_service_status", return_value="running"),
+            patch.object(monitor, "anydesk_output", side_effect=[
+                "online", "123456789", "Offline", "offline", "Online", "987654321", "Online",
+            ]) as cli,
+            patch.object(monitor, "restart_anydesk_service", return_value=True) as restart,
+        ):
+            self.assertEqual(self.anydesk_tick(0), "123456789")
+            self.assertIsNone(self.anydesk_tick(15))
+            self.assertIsNone(self.anydesk_tick(15))
+            restart.assert_not_called()
+            self.assertIsNone(self.anydesk_tick(16))
+            restart.assert_called_once()
+            self.assertEqual(self.anydesk_tick(17), "987654321")
+            self.assertEqual(self.anydesk_tick(32), "987654321")
+        self.assertEqual([item.args[1] for item in cli.call_args_list], [
+            "--get-status", "--get-id", "--get-status", "--get-status", "--get-status", "--get-id", "--get-status",
+        ])
+        log = (self.directory / "computer_health.log").read_text()
+        self.assertIn("AnyDesk reports offline", log)
+        self.assertIn("AnyDesk check passed after restart", log)
+
+    def test_failed_id_lookup_after_restart_cannot_report_the_cached_id(self):
+        connection = self.mock_database()
+        cursor = connection.cursor.return_value.__enter__.return_value
+        with (
+            patch.object(monitor.sys, "platform", "linux"),
+            patch.object(monitor.shutil, "which", return_value="/usr/bin/anydesk"),
+            patch.object(monitor, "anydesk_service_status", return_value="running"),
+            patch.object(monitor, "anydesk_output", side_effect=[
+                "online", "123456789", "offline", "offline",
+                "online", subprocess.TimeoutExpired("get-id", 5), "online", "987654321",
+            ]),
+            patch.object(monitor, "restart_anydesk_service", return_value=True) as restart,
+            redirect_stdout(io.StringIO()),
+        ):
+            for minute in (0, 15, 16, 17, 18):
+                with patch.object(monitor.time, "time", return_value=1_800_000_000 + minute * 60):
+                    monitor.insert_metrics(self.metrics)
+        restart.assert_called_once()
+        health = call(monitor.INSERT_SQL, self.metrics)
+        self.assertEqual(cursor.execute.call_args_list, [
+            health, call(monitor.UPSERT_ANYDESK_SQL, ("test-pc", "123456789")),
+            health, health, health,
+            health, call(monitor.UPSERT_ANYDESK_SQL, ("test-pc", "987654321")),
+        ])
+
+    def test_anydesk_lock_blocks_duplicate_probes_during_recovery(self):
+        with (
+            (self.directory / "anydesk-restart").open("a") as lock,
+            patch.object(monitor, "check_anydesk") as check,
+        ):
+            self.assertTrue(monitor.lock_restart_attempt(lock))
+            self.assertIsNone(self.anydesk_tick(0))
+            check.assert_not_called()
+
+    def test_failed_daily_id_refresh_retries_without_reporting_the_old_id(self):
+        with (
+            patch.object(monitor.sys, "platform", "linux"),
+            patch.object(monitor.shutil, "which", return_value="/usr/bin/anydesk"),
+            patch.object(monitor, "anydesk_service_status", return_value="running"),
+            patch.object(monitor, "anydesk_output", side_effect=[
+                "online", "123456789", "online", "invalid", "online", "987654321",
+            ]),
+            patch.object(monitor, "restart_anydesk_service") as restart,
+        ):
+            self.assertEqual(self.anydesk_tick(0), "123456789")
+            self.assertIsNone(self.anydesk_tick(1440))
+            self.assertEqual(self.anydesk_tick(1441), "987654321")
+            restart.assert_not_called()
 
     def test_macos_bundle_is_checked_for_online_status(self):
         executable = self.directory / "AnyDesk"
@@ -323,36 +431,105 @@ class ComputerHealthConnectivityTests(unittest.TestCase):
             patch.object(monitor.sys, "platform", "darwin"),
             patch.object(monitor.shutil, "which", return_value=None),
             patch.object(monitor, "MACOS_ANYDESK_EXECUTABLE", executable),
-            patch.object(monitor, "anydesk_output", side_effect=["123456789", "offline"]) as cli,
+            patch.object(monitor, "anydesk_output", return_value="offline") as cli,
             patch.object(monitor, "restart_anydesk_service") as restart,
         ):
-            self.assertIsNone(monitor.read_anydesk_address(
-                "test-pc", restart_on_failure=True, for_upload=True,
-            ))
-        self.assertEqual(cli.call_args_list, [
-            call(str(executable), "--get-id"),
-            call(str(executable), "--get-status", timeout=3, check=False),
-        ])
+            self.assertIsNone(self.anydesk_tick(0))
+            self.assertIsNone(self.anydesk_tick(1))
+        self.assertEqual(cli.call_args_list, [call(str(executable), "--get-status", timeout=3, check=False)] * 2)
         restart.assert_not_called()
         self.assertIn("AnyDesk reports offline", (self.directory / "computer_health.log").read_text())
 
-    def test_anydesk_logs_unavailable_status_and_preserves_valid_id(self):
-        with patch.object(monitor, "anydesk_output", side_effect=["123456789", ""]):
-            self.assertEqual(monitor.lookup_anydesk_address(
-                "anydesk", "test-pc", for_upload=True,
-            ), "123456789")
+    def test_unavailable_status_never_refreshes_the_cached_address(self):
+        with (
+            patch.object(monitor.sys, "platform", "linux"),
+            patch.object(monitor.shutil, "which", return_value="/usr/bin/anydesk"),
+            patch.object(monitor, "anydesk_service_status", return_value="running"),
+            patch.object(monitor, "anydesk_output", side_effect=[
+                "online", "123456789", "", subprocess.TimeoutExpired("status", 3),
+            ]),
+            patch.object(monitor, "restart_anydesk_service") as restart,
+        ):
+            self.assertEqual(self.anydesk_tick(0), "123456789")
+            self.assertIsNone(self.anydesk_tick(15))
+            self.assertIsNone(self.anydesk_tick(16, restart=False))
+            self.assertIsNone(self.anydesk_tick(17))
+            self.assertEqual(monitor.read_anydesk_address("test-pc"), "123456789")
+            restart.assert_not_called()
         self.assertIn("AnyDesk online status unavailable", (self.directory / "computer_health.log").read_text())
 
     def test_offline_anydesk_id_is_not_refreshed_if_restart_fails(self):
         with (
             patch.object(monitor.sys, "platform", "linux"),
             patch.object(monitor.shutil, "which", return_value="/usr/bin/anydesk"),
-            patch.object(monitor, "anydesk_output", side_effect=["123456789", "offline"]),
-            patch.object(monitor, "restart_anydesk_service", return_value=False),
+            patch.object(monitor, "anydesk_service_status", return_value="running"),
+            patch.object(monitor, "anydesk_output", return_value="offline"),
+            patch.object(monitor, "restart_anydesk_service", return_value=False) as restart,
         ):
-            self.assertIsNone(monitor.read_anydesk_address(
-                "test-pc", restart_on_failure=True, for_upload=True,
-            ))
+            self.assertIsNone(self.anydesk_tick(0))
+            self.assertIsNone(self.anydesk_tick(1))
+            self.assertIsNone(self.anydesk_tick(2))
+            restart.assert_called_once()
+
+    def test_unknown_service_state_cannot_trigger_recovery(self):
+        with (
+            patch.object(monitor.sys, "platform", "linux"),
+            patch.object(monitor.shutil, "which", side_effect=lambda name: "/usr/bin/" + name),
+            patch.object(monitor.subprocess, "run", side_effect=[
+                subprocess.TimeoutExpired("systemctl", 3),
+                subprocess.CompletedProcess("systemctl", 0, "LoadState=not-found\nActiveState=inactive\n"),
+            ]),
+            patch.object(monitor, "anydesk_output", return_value="offline"),
+            patch.object(monitor, "restart_anydesk_service") as restart,
+        ):
+            self.assertIsNone(self.anydesk_tick(0))
+            self.assertIsNone(self.anydesk_tick(1))
+            restart.assert_not_called()
+
+    def test_service_recovery_during_database_outage_uses_existing_sudo_rule_and_cooldown(self):
+        self.mock_database()
+        failed = subprocess.CompletedProcess("systemctl", 0, "LoadState=loaded\nActiveState=failed\n")
+        restarted = subprocess.CompletedProcess("sudo", 0)
+        started = int(monitor.time.time())
+        with (
+            patch.object(sys.modules["psycopg2"], "connect", side_effect=RuntimeError("DB down")),
+            patch.object(monitor.sys, "platform", "linux"),
+            patch.object(monitor.os, "geteuid", return_value=1000, create=True),
+            patch.object(monitor.shutil, "which", side_effect=lambda name: "/usr/bin/" + name),
+            patch.object(monitor.subprocess, "run", side_effect=[
+                failed, failed, restarted, failed, failed,
+            ]) as command,
+            patch.object(monitor, "anydesk_output") as cli,
+        ):
+            for minute in range(4):
+                with (
+                    patch.object(monitor.time, "time", return_value=started + minute * 60),
+                    self.assertRaisesRegex(RuntimeError, "DB down"),
+                ):
+                    monitor.insert_metrics(self.metrics)
+        self.assertEqual(command.call_count, 5)
+        self.assertEqual(command.call_args_list[2].args[0], [
+            "sudo", "-n", "--", "/usr/bin/systemctl", "restart", "anydesk.service",
+        ])
+        cli.assert_not_called()
+
+    def test_only_confirmed_online_reports_advance_dashboard_timestamp(self):
+        connection = self.mock_database()
+        cursor = connection.cursor.return_value.__enter__.return_value
+        with (
+            patch.object(monitor.sys, "platform", "linux"),
+            patch.object(monitor.shutil, "which", return_value="/usr/bin/anydesk"),
+            patch.object(monitor, "anydesk_service_status", return_value="running"),
+            patch.object(monitor, "anydesk_output", side_effect=["online", "123456789", "", "online", "987654321"]),
+            redirect_stdout(io.StringIO()),
+        ):
+            for minute in (0, 1, 15, 16):
+                with patch.object(monitor.time, "time", return_value=1_800_000_000 + minute * 60):
+                    monitor.insert_metrics(self.metrics)
+        health = call(monitor.INSERT_SQL, self.metrics)
+        report = call(monitor.UPSERT_ANYDESK_SQL, ("test-pc", "123456789"))
+        recovered = call(monitor.UPSERT_ANYDESK_SQL, ("test-pc", "987654321"))
+        self.assertEqual(cursor.execute.call_args_list, [health, report, health, health, health, recovered])
 
     def mock_database(self):
         connection = MagicMock()
