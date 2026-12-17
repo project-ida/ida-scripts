@@ -190,79 +190,35 @@ current status, run the following as the scheduled account.
     anydesk_status=$(timeout 8s anydesk --get-status </dev/null)
     printf 'AnyDesk status=[%s] exit=%s\n' "$anydesk_status" "$?"
 
-Recover AnyDesk when its queues fill shared memory
+One-off AnyDesk shared-memory cleanup over SSH on Linux
 
-If the service exits with 7/BUS or the monitor logs SIGBUS, check whether
-/dev/shm is full. On the affected Pi, thousands of ad_qipcq_* files consumed
-the space, and AnyDesk tray and frontend processes still held queues open
-after the service stopped. Compare the filesystem usage above with the
-largest files and their owners.
+If RAM keeps dropping or AnyDesk exits with 7/BUS, check /dev/shm. On
+pi-09, each AnyDesk 8.1.1 --get-id or --get-status call left about 40 KiB
+there. The longer intervals slow the buildup. Existing files can survive
+a service restart. To see which files account for the space without
+starting AnyDesk, run the following.
 
-    sudo du -ahx /dev/shm | sort -hr | head -n 20
-    sudo lsof -nP -w /dev/shm | awk 'index($0, "/ad_qipcq_") { if (++count <= 20) print }'
-
-If df shows more usage than du accounts for, look for deleted files that
-processes still have open.
-
-    sudo lsof -nP +aL1 /dev/shm | head -n 30
-
-Use the recovery block only when /dev/shm is full and the AnyDesk queue
-files account for the buildup. It closes AnyDesk sessions for the current
-user, so stay connected over SSH. Run it as the account that owns the
-AnyDesk tray and runs computer_health, with administrator sudo access.
-If lsof is missing on Pi or Ubuntu, install it with sudo apt install lsof.
-
-Temporarily comment out the computer_health command using crontab -e and
-let any running tick finish so a lookup cannot open new queues mid-cleanup.
-The block also takes the monitor's existing restart lock. It stops before
-removing files if the open-file check fails or any queues are still in use.
-
-    mkdir -p "$HOME/.local/state/ida-scripts"
-    (
-        flock -w 20 9 || exit 1
-        if ! mountpoint -q /dev/shm || ! command -v lsof >/dev/null; then
-            printf '%s\n' 'Expected a /dev/shm mount and the lsof command.' >&2
-            exit 1
-        fi
-        sudo systemctl stop anydesk.service || exit 1
-        pkill -TERM -u "$(id -u)" -x anydesk || true
-        sleep 5
-
-        open_files=$(sudo lsof -nP -w -Q /dev/shm) || exit 1
-        if printf '%s\n' "$open_files" |
-            awk 'index($0, "/ad_qipcq_") { if (++count <= 8) print }
-                 END { exit (count ? 0 : 1) }'
-        then
-            printf '%s\n' 'AnyDesk queues are still in use. Cleanup stopped.' >&2
-            exit 1
-        fi
-
-        sudo find /dev/shm -maxdepth 1 -type f -name 'ad_qipcq_*' -delete || exit 1
-        df -h /dev/shm
-        sudo systemctl start anydesk.service || exit 1
-        sleep 3
-        systemctl is-active anydesk.service
-        timeout 8s anydesk --get-status
-    ) 9>>"$HOME/.local/state/ida-scripts/anydesk-restart"
-
-After recovery, try a real incoming AnyDesk connection and restore the
-computer_health entry. If cleanup stopped because queues were in use,
-inspect the process list before retrying.
-
-Check shared-memory growth without launching AnyDesk
-
-On a Raspberry Pi running AnyDesk 8.1.1, each --get-id and --get-status
-call left about 40 KiB of files in /dev/shm. The longer intervals slow
-that growth. Existing files can persist across service restarts. The
-manual recovery procedure above covers only the older ad_qipcq_* queues.
-Compare these counts and allocated sizes over time as the cron user.
-
-    date -u
     df -h /dev/shm
     find /dev/shm -maxdepth 1 -type f -name 'ad_*' -printf '%b %f\n' |
         awk '{ sub(/_[0-9].*/, "", $2); files[$2]++; blocks[$2] += $1 }
              END { for (name in files) printf "%8.2f MiB  %7d files  %s\n", blocks[name]/2048, files[name], name }' |
         sort -nr
+
+If the totals are small, look elsewhere before interrupting AnyDesk.
+
+    sudo du -ahx /dev/shm | sort -hr | head -n 20
+    sudo lsof -nP +aL1 /dev/shm | head -n 30
+
+For a one-off cleanup on Raspberry Pi OS or Ubuntu, run clean_anydesk.sh
+over SSH as the computer_health user. The first command only previews
+the files. The second asks you to type CLEAN before closing AnyDesk
+sessions, removing old files and restarting the service.
+
+    bash ~/ida-scripts/clean_anydesk.sh --dry-run
+    bash ~/ida-scripts/clean_anydesk.sh
+
+Keep SSH connected and test an incoming AnyDesk connection afterwards.
+Cleanup requires administrator sudo access. The monitor never runs it.
 
 AnyDesk restart permissions for Linux cron
 
